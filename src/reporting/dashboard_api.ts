@@ -78,7 +78,10 @@ export interface DashboardPayload {
       Trading tab. */
   paperActiveWallets: number;
   paperTotalWallets: number;
-  /** Real-only tallies (LIVE THINGS tab): running/all LIVE + LIVE_LANE wallets. */
+  /** Real-only tallies (LIVE THINGS tab): running/all LIVE + LIVE_LANE wallets
+      that are NOT copy lanes — every copy_trade wallet (LIVE account, LIVE
+      lane, or paper) lives on the Copy Trading tab exclusively, never
+      duplicated here (owner decision 2026-11-14). */
   liveActiveWallets: number;
   liveTotalWallets: number;
   wallets: WalletDashboardEntry[];
@@ -211,22 +214,32 @@ export function buildDashboardPayload(
   const isRealMode = (e: WalletDashboardEntry) => e.mode === 'LIVE' || e.mode === 'LIVE_LANE';
   const liveEntries = entries.filter(isRealMode);
   const paperEntries = entries.filter((e) => !isRealMode(e));
-  const syncedLive = entries.filter((e) => e.mode === 'LIVE' && e.exchangeSynced);
+  /* LIVE THINGS tallies (owner decision 2026-11-14): every copy_trade wallet —
+     LIVE account or LIVE lane — lives on the Copy Trading tab ONLY, so it is
+     never duplicated here. LIVE THINGS shows real money NOT managed by copy
+     trading; the Copy Trading tab (live-first sort) owns the copy view.
+     Fleet-wide totals below still count every wallet. */
+  const liveTabEntries = liveEntries.filter((e) => e.strategy !== 'copy_trade');
+  const syncedLiveTab = liveTabEntries.filter((e) => e.mode === 'LIVE' && e.exchangeSynced);
+  /* "Real Capital (LIVE exchange)" is ACCOUNT-level exchange truth: when this
+     tab holds no LIVE ACCOUNT wallet at all (only lanes, or nothing), an
+     honest $0 is shown — "syncing…" is reserved for an existing LIVE account
+     wallet whose exchange answer is still pending (never a fake forever-sync). */
+  const liveAccountTabEntries = liveTabEntries.filter((e) => e.mode === 'LIVE');
   const liveCapital: number | null =
-    liveEntries.length === 0
-      ? 0 // no LIVE wallets at all → real money is $0, not "syncing"
-      : syncedLive.length > 0
+    liveAccountTabEntries.length === 0
+      ? 0 // no non-copy LIVE account wallet on this tab → $0, never fake "syncing…"
+      : syncedLiveTab.length > 0
         ? Number(
-            syncedLive.reduce((s, e) => s + (e.exchangeUsd ?? e.availableBalance), 0).toFixed(4),
+            syncedLiveTab.reduce((s, e) => s + (e.exchangeUsd ?? e.availableBalance), 0).toFixed(4),
           )
         : null; // LIVE exists, exchange never answered → unknown, never faked
   /* Dashboard-tab paper tallies exclude copy_trade lanes (they live on the
-     Copy Trading tab, which sorts them live-first then paper). LIVE tallies
-     keep every LIVE/LIVE_LANE wallet: LIVE THINGS is the real-money view. */
+     Copy Trading tab, which sorts them live-first then paper). */
   const paperTabEntries = paperEntries.filter((e) => e.strategy !== 'copy_trade');
   const paperCapital = Number(paperTabEntries.reduce((s, e) => s + e.capitalAllocated, 0).toFixed(4));
-  const liveRealizedPnl = Number(liveEntries.reduce((s, e) => s + e.realizedPnl, 0).toFixed(4));
-  const liveUnrealizedPnl = Number(liveEntries.reduce((s, e) => s + e.unrealizedPnl, 0).toFixed(4));
+  const liveRealizedPnl = Number(liveTabEntries.reduce((s, e) => s + e.realizedPnl, 0).toFixed(4));
+  const liveUnrealizedPnl = Number(liveTabEntries.reduce((s, e) => s + e.unrealizedPnl, 0).toFixed(4));
   const paperRealizedPnl = Number(paperTabEntries.reduce((s, e) => s + e.realizedPnl, 0).toFixed(4));
   const paperUnrealizedPnl = Number(
     paperTabEntries.reduce((s, e) => s + e.unrealizedPnl, 0).toFixed(4),
@@ -246,9 +259,9 @@ export function buildDashboardPayload(
       : paperTabEntries.length,
     paperTotalWallets: paperTabEntries.length,
     liveActiveWallets: runningWalletIds
-      ? liveEntries.filter((e) => runningWalletIds.has(e.walletId)).length
-      : liveEntries.length,
-    liveTotalWallets: liveEntries.length,
+      ? liveTabEntries.filter((e) => runningWalletIds.has(e.walletId)).length
+      : liveTabEntries.length,
+    liveTotalWallets: liveTabEntries.length,
     totalPnl: Number((totalRealizedPnl + totalUnrealizedPnl).toFixed(4)),
     totalRealizedPnl: Number(totalRealizedPnl.toFixed(4)),
     totalUnrealizedPnl: Number(totalUnrealizedPnl.toFixed(4)),

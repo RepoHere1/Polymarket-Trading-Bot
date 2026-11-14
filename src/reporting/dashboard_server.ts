@@ -3406,7 +3406,9 @@ function renderSummaryLive(d){
   const liveSynced=d.liveCapital!==null&&d.liveCapital!==undefined;
   const dashOr=v=>liveSynced?v:'<span style="color:var(--muted)" title="'+capTitle+'">—</span>';
   const liveR=d.liveRealizedPnl||0, liveU=d.liveUnrealizedPnl||0, liveT=liveR+liveU;
-  const laneBudgets=((d.wallets)||[]).filter(w=>w.mode==='LIVE_LANE').reduce((s,w)=>s+(w.capitalAllocated||0),0);
+  /* Lane allotments here EXCLUDE copy lanes — the Copy Trading tab owns them
+     (owner decision 2026-11-14: no copy duplicates on LIVE THINGS). */
+  const laneBudgets=((d.wallets)||[]).filter(w=>w.mode==='LIVE_LANE'&&w.strategy!=='copy_trade').reduce((s,w)=>s+(w.capitalAllocated||0),0);
   $('#summary-live').innerHTML=
     '<div class="s-card"><div class="label">Active LIVE Wallets</div><div class="value">'+(d.liveActiveWallets ?? 0)+' <span style="font-size:12px;opacity:.65">of '+(d.liveTotalWallets ?? 0)+'</span></div></div>'+
     '<div class="s-card"><div class="label">Real Capital (LIVE exchange)</div><div class="value" title="'+capTitle+'">'+liveCap+'</div><div style="font-size:11px;opacity:.6">LIVE lane allotments: '+usd(laneBudgets,0)+' of it</div></div>'+
@@ -3500,10 +3502,13 @@ function renderWallets(wl){
   $('#wallets').innerHTML=wl.filter(w=>w.mode==='PAPER'&&w.strategy!=='copy_trade').map(walletCard).join('');
 }
 function renderLiveWallets(wl){
-  const live=wl.filter(w=>w.mode==='LIVE'||w.mode==='LIVE_LANE');
+  /* LIVE THINGS TAB = real money ONLY and NO copy lanes — every copy_trade
+     wallet (LIVE account, LIVE lane, paper lane) is managed on the Copy
+     Trading tab exclusively (owner decision 2026-11-14): no duplicates here. */
+  const live=wl.filter(w=>(w.mode==='LIVE'||w.mode==='LIVE_LANE')&&w.strategy!=='copy_trade');
   $('#wallets-live').innerHTML=live.length>0
     ?live.map(walletCard).join('')
-    :'<p class="empty">No LIVE wallets yet. Create one in the Wallets tab (LIVE account or LIVE LANE), or spawn a \u2691 LIVE twin from a Copy Trading card.</p>';
+    :'<p class="empty">No non-copy LIVE wallets yet. Create one in the Wallets tab (LIVE account or LIVE LANE). Copy-trade wallets — real-money ones included — live on the \uD83E\uDD16 Copy Trading tab only.</p>';
 }
 
 /* ─── Toggle wallet start/stop ─── */

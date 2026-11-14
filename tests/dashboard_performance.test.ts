@@ -183,6 +183,49 @@ describe('dashboard summary — running wallets and LIVE capital truth', () => {
     expect(payload.paperCapital).toBeCloseTo(300, 4);
     expect(payload.totalWallets).toBe(3); // fleet-wide totals stay whole
   });
+
+  it('LIVE THINGS tallies exclude every copy wallet (Copy Trading tab owns them); fleet totals still count them', () => {
+    const payload = buildDashboardPayload(
+      [
+        state({ walletId: 'live1', mode: 'LIVE', capitalAllocated: 100, availableBalance: 240, exchangeSynced: true, exchangeUsd: 250.5, realizedPnl: 0 }),
+        state({ walletId: 'lane1', mode: 'LIVE_LANE', capitalAllocated: 50, realizedPnl: 2 }),
+        // a whole-account LIVE copy wallet — its exchange USD is real, but the Copy Trading tab shows it
+        state({ walletId: 'copyacct', mode: 'LIVE', assignedStrategy: 'copy_trade', capitalAllocated: 1000, availableBalance: 12, exchangeSynced: true, exchangeUsd: 12.5, realizedPnl: 9 }),
+        // a LIVE copy lane — real budget, owned by the Copy Trading tab too
+        state({ walletId: 'copylane', mode: 'LIVE_LANE', assignedStrategy: 'copy_trade', capitalAllocated: 50, realizedPnl: 7 }),
+        state({ walletId: 'p1', capitalAllocated: 100 }),
+      ],
+      new Map([
+        ['live1', []],
+        ['lane1', []],
+        ['copyacct', []],
+        ['copylane', []],
+        ['p1', []],
+      ]),
+    );
+    expect(payload.liveTotalWallets).toBe(2); // live1 + lane1 only — copyacct & copylane excluded
+    expect(payload.liveCapital).toBeCloseTo(250.5, 4); // copy account exchange USD not shown here
+    expect(payload.liveRealizedPnl).toBeCloseTo(2, 4); // copylane's 7 and copyacct's 9 excluded
+    expect(payload.liveUnrealizedPnl).toBeCloseTo(0, 4);
+    expect(payload.paperTotalWallets).toBe(1); // p1 only — copy paper lanes stay off the Dashboard tab
+    expect(payload.totalWallets).toBe(5); // fleet-wide totals still count every wallet
+  });
+
+  it('LIVE THINGS shows a real $0 (not fake "syncing…") when the only LIVE account wallet is a copy wallet', () => {
+    const payload = buildDashboardPayload(
+      [
+        state({ walletId: 'copyacct', mode: 'LIVE', assignedStrategy: 'copy_trade', capitalAllocated: 1000, availableBalance: 12, exchangeSynced: true, exchangeUsd: 12.5 }),
+        state({ walletId: 'lane1', mode: 'LIVE_LANE', capitalAllocated: 5 }),
+      ],
+      new Map([
+        ['copyacct', []],
+        ['lane1', []],
+      ]),
+    );
+    expect(payload.liveTotalWallets).toBe(1); // just lane1 — the copy account is on the Copy Trading tab
+    expect(payload.liveCapital).toBeCloseTo(0, 4); // honest $0 — nothing on this tab holds account money
+    expect(payload.totalWallets).toBe(2);
+  });
 });
 
 describe('wallet detail risk utilization is exchange-truth for LIVE', () => {
