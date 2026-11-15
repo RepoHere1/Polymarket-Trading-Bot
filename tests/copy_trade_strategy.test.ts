@@ -315,7 +315,7 @@ describe('CopyTradeStrategy — Copy Modes', () => {
 describe('CopyTradeStrategy — Sizing', () => {
   it('sizes with fixed mode (fixed_size is USD notional → shares = $ / price)', async () => {
     const s = createStrategy({ poll_interval_seconds: 0, size_mode: 'fixed', fixed_size: 15 });
-    s.onMarketUpdate(mkMarket()); // price 0.60
+    s.onMarketUpdate(mkMarket()); // ask 0.61 — taker price
 
     fetchMock.mockResolvedValue({
       ok: true,
@@ -326,8 +326,9 @@ describe('CopyTradeStrategy — Sizing', () => {
     const signals = s.generateSignals();
     const orders = s.sizePositions(signals);
     expect(orders.length).toBe(1);
-    expect(orders[0].size).toBe(25); // $15 notional / $0.60 = 25 shares
-    expect(orders[0].size * orders[0].price).toBeCloseTo(15, 5);
+    expect(orders[0].size).toBe(25); // ceil($15 / $0.61 ask) = 25 shares
+    // CEIL keeps the notional at or above fixed_size (CLOB $1 minimum)
+    expect(orders[0].size * orders[0].price).toBeGreaterThanOrEqual(15);
   });
 
   it('sizes with proportional mode', async () => {
@@ -866,9 +867,40 @@ describe('CopyTradeStrategy — Small-lane viability', () => {
     await s.onTimer();
     const orders = s.sizePositions(s.generateSignals());
     expect(orders.length).toBe(1);
-    // 20% of $5 = $1 cap → floor($1 / $0.60) = 1 share = $0.60 — affordable
+    // 20% of $5 = $1 cap → floor($1 / $0.61 ask) = 1 share = $0.61 — affordable
     expect(orders[0].size).toBe(1);
-    expect(orders[0].size * orders[0].price).toBeCloseTo(0.6, 5);
+    expect(orders[0].size * orders[0].price).toBeCloseTo(0.61, 5);
+  });
+
+  it('fixed mode CEILs shares so the notional clears the $1 CLOB minimum when caps allow', async () => {
+    const s = new CopyTradeStrategy();
+    s.initialize({
+      wallet: mkWallet({ capitalAllocated: 100, availableBalance: 100 }),
+      config: {
+        ...DEFAULT_COPY_TRADE_CONFIG,
+        whale_addresses: [WHALE_A],
+        poll_interval_seconds: 0,
+        fixed_size: 1,
+      } as unknown as Record<string, unknown>,
+    });
+    s.onMarketUpdate(mkMarket({
+      outcomePrices: [0.075, 0.925],
+      midPrice: 0.075,
+      bid: 0.07,
+      ask: 0.08,
+    }));
+
+    fetchMock.mockResolvedValue({
+      ok: true,
+      json: async () => mkApiTrades([{ hash: 'tx-ceil1', side: 'BUY', size: 1500, price: 0.075 }]),
+    });
+
+    await s.onTimer();
+    const orders = s.sizePositions(s.generateSignals());
+    expect(orders.length).toBe(1);
+    // taker ask 0.08 → ceil($1 / $0.08) = 13 shares → $1.04 notional ≥ $1
+    expect(orders[0].size).toBe(13);
+    expect(orders[0].size * orders[0].price).toBeGreaterThanOrEqual(1);
   });
 });
 
@@ -916,8 +948,8 @@ describe('CopyTradeStrategy — On-demand gamma market fetch', () => {
     const orders = s.sizePositions(s.generateSignals());
     expect(orders.length).toBe(1);
     expect(orders[0].marketId).toBe('mkt-gamma');
-    expect(orders[0].price).toBeCloseTo(0.25, 4);
-    expect(orders[0].size).toBe(40); // $10 notional / $0.25
+    expect(orders[0].price).toBeCloseTo(0.26, 4); // taker ask, not the 0.25 mid
+    expect(orders[0].size).toBe(39); // ceil($10 notional / $0.26 ask)
   });
 
   it('never fabricates a market when gamma returns nothing usable', async () => {

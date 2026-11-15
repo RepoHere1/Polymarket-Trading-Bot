@@ -44,9 +44,13 @@ export class Engine {
    * that is flagged and the wallet fills whatever is really there.
    */
   private async checkDepth(order: OrderRequest): Promise<{ filledSize: number; reason?: string }> {
-    const market = this.stream.getMarket(order.marketId);
+    /* Whale-copy markets can live outside the broadcast snapshot — backfill
+       REAL gamma metadata on demand instead of dropping the order. Fills are
+       still matched against the live CLOB book; this is metadata only. */
+    const market = this.stream.getMarket(order.marketId)
+      ?? (await this.stream.ensureMarket(order.marketId));
     if (!market) {
-      return { filledSize: 0, reason: 'market not in live cache' };
+      return { filledSize: 0, reason: 'market not in live cache or gamma' };
     }
     const tokenId = order.outcome === 'YES' ? market.clobTokenIds[0] : market.clobTokenIds[1];
     if (!tokenId) {
@@ -373,6 +377,19 @@ export class Engine {
         /* ── Step B: check executable depth before sending ── */
         const depth = await this.checkDepth(order);
         if (depth.filledSize <= 0) {
+          /* Pino too — drops were only reaching the dashboard ring buffer
+             (consoleLog), which kept the copy-fleet stall invisible in
+             bot_out.log. */
+          logger.warn({
+            walletId: order.walletId,
+            strategy: runner.strategy.name,
+            marketId: order.marketId,
+            side: order.side,
+            outcome: order.outcome,
+            price: order.price,
+            size: order.size,
+            reason: depth.reason,
+          }, 'Order dropped at depth check');
           consoleLog.warn('DEPTH', `[${runner.strategy.name}] Dropped ${order.side} ${order.outcome} ×${order.size} @ $${order.price.toFixed(4)} — ${depth.reason}`, {
             walletId: order.walletId,
             marketId: order.marketId,
@@ -396,6 +413,15 @@ export class Engine {
         /* ── Step A: route and use the REAL fill result ── */
         const fill = await this.orderRouter.route(order);
         if (!fill) {
+          logger.warn({
+            walletId: order.walletId,
+            strategy: runner.strategy.name,
+            marketId: order.marketId,
+            side: order.side,
+            outcome: order.outcome,
+            price: order.price,
+            size: order.size,
+          }, 'Order routed but not filled');
           consoleLog.warn('ORDER', `[${runner.strategy.name}] No fill — ${order.side} ${order.outcome} ×${order.size} @ $${order.price.toFixed(4)} did not cross the book`, {
             walletId: order.walletId,
             marketId: order.marketId,

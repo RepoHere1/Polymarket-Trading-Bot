@@ -175,6 +175,10 @@ interface CopyPosition {
   whaleAddress: string;
   /** Whether the whale has already exited this market */
   whaleExited: boolean;
+  /** Bid/ask spread at entry, in bps of entry price. SLs are widened by
+   *  this: entries take the ASK while marks use the last/mid, so a fixed
+   *  tight SL would mechanically stop out on the half-spread and churn. */
+  entrySpreadBps: number;
 }
 
 /** Per-whale performance tracking */
@@ -395,10 +399,13 @@ export class CopyTradeStrategy extends BaseStrategy {
       const existingExposure = this.getMarketExposure(signal.marketId);
       if (existingExposure >= this.cfg.max_exposure_per_market_usd) continue;
 
-      // Determine outcome price
+      // Determine outcome price — TAKER price when a real quote exists.
+      // Sizing at the mid issues a marketable limit that often sits below
+      // the best ask and never crosses ("no visible depth at limit"); the
+      // ask is the honest price a BUY actually pays (NO = 1 − best bid).
       const outcomePrice = signal.outcome === 'YES'
-        ? market.outcomePrices[0]
-        : (market.outcomePrices[1] ?? 1 - market.outcomePrices[0]);
+        ? (market.ask > 0 ? market.ask : market.outcomePrices[0])
+        : (market.bid > 0 ? 1 - market.bid : (market.outcomePrices[1] ?? 1 - market.outcomePrices[0]));
       const safePrice = Number(Math.max(0.02, Math.min(0.98, outcomePrice)).toFixed(4));
 
       // Calculate size based on mode
@@ -457,6 +464,9 @@ export class CopyTradeStrategy extends BaseStrategy {
       peakPnlBps: 0,
       whaleAddress: whaleAddr,
       whaleExited: false,
+      // Real spread at entry (ask − bid over entry). Falls back to 0 when
+      // the quote is missing/stale — never invented.
+      entrySpreadBps: this.entrySpreadBps(order.marketId, order.price),
     });
 
     // Update whale performance
@@ -496,9 +506,11 @@ export class CopyTradeStrategy extends BaseStrategy {
       if (pnlBps >= this.cfg.take_profit_bps) {
         exitReason = `TP: +${pnlBps.toFixed(0)}bps`;
       }
-      // 2. Stop loss
-      else if (pnlBps <= -this.cfg.stop_loss_bps) {
-        exitReason = `SL: ${pnlBps.toFixed(0)}bps`;
+      // 2. Stop loss — widened by the spread PAID at entry. Entries cross
+      //    the spread (taker ask) while marks use last/mid; without this,
+      //    every wide-spread market mechanically stop-outs on entry churn.
+      else if (pnlBps <= -(this.cfg.stop_loss_bps + pos.entrySpreadBps)) {
+        exitReason = `SL: ${pnlBps.toFixed(0)}bps (stop ${this.cfg.stop_loss_bps} + spread ${pos.entrySpreadBps}bps)`;
       }
       // 3. Trailing stop
       else if (
@@ -654,8 +666,12 @@ export class CopyTradeStrategy extends BaseStrategy {
     switch (this.cfg.size_mode) {
       case 'fixed':
         /* fixed_size is USD NOTIONAL (matches the dashboard form unit).
-           Shares = dollars / price, then capped by capital + share caps. */
-        size = Math.floor(this.cfg.fixed_size / Math.max(price, 0.01));
+           Shares = dollars / price, then capped by capital + share caps.
+           CEIL, not floor: floor() shaved the notional BELOW the $1 CLOB
+           minimum on LIVE lanes (e.g. $1 / $0.075 → 13 sh = $0.975 →
+           unplaceable). ceil keeps cost ≥ fixed_size whenever the caps
+           allow it; tighter capital caps still floor as before. */
+        size = Math.ceil(this.cfg.fixed_size / Math.max(price, 0.01));
         break;
 
       case 'proportional': {
@@ -834,6 +850,14 @@ export class CopyTradeStrategy extends BaseStrategy {
       if (pos.marketId === marketId) return pos.whaleAddress;
     }
     return undefined;
+  }
+
+  /** Spread paid at entry, in bps of the entry price (0 when unknown). */
+  private entrySpreadBps(marketId: string, entryPrice: number): number {
+    const m = this.markets.get(marketId);
+    if (!m || entryPrice <= 0) return 0;
+    if (!(m.bid > 0) || !(m.ask > m.bid)) return 0;
+    return Math.round(((m.ask - m.bid) / entryPrice) * 10_000);
   }
 
   private getTotalTradesCopied(): number {

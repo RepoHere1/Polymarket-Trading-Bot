@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { Engine } from '../src/core/engine';
 import { OrderRouter } from '../src/execution/order_router';
 import { TradeExecutor } from '../src/execution/trade_executor';
@@ -228,13 +228,46 @@ describe('Engine fill flow (Steps A + B)', () => {
     expect(h.fills[0].size).toBe(5);
   });
 
-  it('drops the order when the market is not in the live cache', async () => {
+  it('drops the order when the market is in neither the live cache nor gamma', async () => {
     const h = buildHarness(deepBook, realFill);
-    // NOTE: intentionally no seedMarket() call
+    // NOTE: intentionally no seedMarket() — and gamma resolves nothing
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, json: async () => [] }));
+    try {
+      await h.processSignals();
 
-    await h.processSignals();
+      expect(h.wallet.calls).toBe(0);
+      expect(h.fills.length).toBe(0);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 
-    expect(h.wallet.calls).toBe(0);
-    expect(h.fills.length).toBe(0);
+  it('backfills an uncached market from gamma instead of dropping the order (copy-fleet fix)', async () => {
+    const h = buildHarness(deepBook, realFill);
+    // market NOT seeded — the engine must fetch REAL gamma metadata on demand
+    const gammaRow = {
+      conditionId: 'mkt-1',
+      question: 'Whale market?',
+      slug: 'whale-market',
+      outcomes: JSON.stringify(['Yes', 'No']),
+      outcomePrices: JSON.stringify(['0.5', '0.5']),
+      clobTokenIds: JSON.stringify(['tok-yes', 'tok-no']),
+      bestBid: 0.49,
+      bestAsk: 0.51,
+      volume24hr: 1000,
+      liquidityNum: 5000,
+    };
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: async () => [gammaRow] });
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      await h.processSignals();
+
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(String(fetchMock.mock.calls[0][0])).toContain('http://gamma.test/markets?condition_ids=mkt-1');
+      expect(h.wallet.calls).toBe(1); // routed, not dropped at the depth gate
+      expect(h.fills.length).toBe(1); // real fill notified
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });
