@@ -40,6 +40,11 @@ any state.
 
 ## OPERATOR LAW — the governance model of this bot
 
+- EXIT LAW (owner, 2026-11-14): the copy fleet NEVER uses stops, trailing
+  stops, take-profits, or time exits. A copied position exits ONLY when the
+  whale exits (mirroring their sell, priced at the bid) or when the market
+  RESOLVES and the engine's settlement sweep redeems it (winner $1.00,
+  loser $0). Do not reintroduce mechanical exits on copy positions.
 - The owner's dashboard buttons (START/RUNNING, PAUSE, REMOVE, CREATE) are
   the ONLY authority over lane state. `engine.resumeRunner` additionally
   calls `strategy.onOperatorResume()` — the operator's START clears every

@@ -215,12 +215,10 @@ strategy_config:
     max_drawdown_pct: 0.15
     max_consecutive_losses: 5
     cooldown_after_loss_seconds: 300
-    # ── Exit Parameters ──
-    take_profit_bps: 150
-    stop_loss_bps: 100
-    trailing_stop_activate_bps: 80
-    trailing_stop_distance_bps: 30
-    time_exit_minutes: 120
+    # ── Exit — OWNER LAW 2026-11-14: NO stops, NO trailing stops, NO
+    # take-profit, NO time exits. Copied positions ride to resolution
+    # ($1.00/share redemption via the engine settlement sweep). The ONLY
+    # software exit is mirroring the whale's own sell, priced at the bid.
     exit_on_whale_exit: true
     # ── Filters ──
     blacklist_markets: []

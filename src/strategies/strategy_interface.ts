@@ -1,4 +1,4 @@
-import { MarketData, OrderRequest, Signal, WalletState } from '../types';
+import { MarketData, OrderOutcome, OrderRequest, Signal, WalletState } from '../types';
 
 export interface StrategyContext {
   wallet: WalletState;
@@ -25,6 +25,15 @@ export interface StrategyInterface {
    * ever call this.
    */
   onOperatorResume?(): void;
+  /**
+   * Resolution hook: the engine calls this when a market this wallet held
+   * shares in has RESOLVED and the PAPER wallet redeemed the shares
+   * (winner $1.00 / loser $0.00). Strategies use it to clear internal
+   * position tracking and book the result. HOLD-TO-RESOLUTION is the
+   * owner's exit law (2026-11-14): winners are realized HERE, not sold
+   * early.
+   */
+  onMarketResolved?(marketId: string, winningOutcome: OrderOutcome): void;
 }
 
 export abstract class BaseStrategy implements StrategyInterface {
@@ -66,6 +75,11 @@ export abstract class BaseStrategy implements StrategyInterface {
    * START outranks them.
    */
   onOperatorResume(): void {
+    return;
+  }
+
+  /** Resolution hook: no-op default. See StrategyInterface.onMarketResolved. */
+  onMarketResolved(_marketId: string, _winningOutcome: OrderOutcome): void {
     return;
   }
 

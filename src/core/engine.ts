@@ -5,10 +5,11 @@ import { WalletManager } from '../wallets/wallet_manager';
 import { OrderRouter } from '../execution/order_router';
 import { StrategyInterface } from '../strategies/strategy_interface';
 import { STRATEGY_REGISTRY } from '../strategies/registry';
-import { AppConfig, MarketData, OrderRequest } from '../types';
+import { AppConfig, MarketData, OrderOutcome, OrderRequest } from '../types';
 import { logger } from '../reporting/logs';
 import { consoleLog } from '../reporting/console_log';
 import { matchAgainstBook } from '../paper_trading/book_matcher';
+import { PaperWallet } from '../wallets/paper_wallet';
 
 interface StrategyRunner {
   strategy: StrategyInterface;
@@ -276,6 +277,12 @@ export class Engine {
   private async tick(): Promise<void> {
     this.tickCount++;
 
+    /* Resolution settlement sweep — HOLD-TO-RESOLUTION (owner exit law
+       2026-11-14): winners realize at $1.00 redemption, not by selling.
+       Fire-and-forget with an in-flight guard; per-market gamma lookups are
+       TTL-cached by OrderbookStream so this cannot burst the API budget. */
+    void this.settleResolvedPositions();
+
     // Log a periodic scan summary every 12 ticks (~60 s at 5 s interval)
     if (this.tickCount % 12 === 0) {
       consoleLog.debug('ENGINE', `Tick #${this.tickCount} — ${this.runners.length} runners, ${this.stream.getAllMarkets().length} cached markets, ${this.marketUpdateCount} updates since last summary`);
@@ -307,6 +314,74 @@ export class Engine {
         });
       }
     }
+  }
+
+  /* ━━━━━━━━━━━━━━ Resolution settlement (OWNER EXIT LAW 2026-11-14) ━━━━━━━━━━━━━━
+     No stops, no trailing stops, no take-profit, no time exits. Positions
+     ride to resolution; this sweep redeems resolved markets the way the
+     exchange does: winner $1.00/share, loser $0. PAPER wallets only — on
+     LIVE the exchange itself redeems and balances reflect it. */
+
+  private settleSweepInFlight = false;
+
+  private async settleResolvedPositions(): Promise<void> {
+    if (this.settleSweepInFlight) return;
+    this.settleSweepInFlight = true;
+    try {
+      for (const runner of this.runners) {
+        const wallet = this.walletManager.getWallet(runner.walletId);
+        if (!(wallet instanceof PaperWallet)) continue; // LIVE redemption is exchange-side
+        const open = wallet.getState().openPositions;
+        if (open.length === 0) continue;
+
+        const marketIds = [...new Set(open.map((p) => p.marketId))];
+        for (const marketId of marketIds) {
+          /* ensureMarket refreshes rows older than 60 s by condition id (no
+             closed=false filter — the broadcast snapshot never carries
+             resolved markets, the by-id lookup does). Real gamma data or a
+             skip; nothing is ever fabricated. */
+          const market = await this.stream.ensureMarket(marketId);
+          if (!market?.closed) continue;
+          const winner = Engine.resolutionWinner(market);
+          if (!winner) continue;
+
+          if (wallet.settleResolved(marketId, winner)) {
+            logger.info({
+              walletId: runner.walletId,
+              strategy: runner.strategy.name,
+              marketId,
+              winningOutcome: winner,
+            }, 'Market resolved — PAPER position redeemed (hold-to-resolution)');
+            try {
+              runner.strategy.onMarketResolved?.(marketId, winner);
+            } catch (err: unknown) {
+              const msg = err instanceof Error ? err.message : String(err);
+              logger.error(
+                { walletId: runner.walletId, strategy: runner.strategy.name, err: msg },
+                'onMarketResolved hook error isolated — settlement itself is complete',
+              );
+            }
+          }
+        }
+      }
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      logger.warn({ err: msg }, 'Resolution settlement sweep failed — retried next tick');
+    } finally {
+      this.settleSweepInFlight = false;
+    }
+  }
+
+  /** A closed market whose prices are pinned to $1/$0 is resolved: the
+   *  side at $1 is the winner. Anything else (still trading, mid-priced)
+   *  is NOT resolved — never guess a payout. */
+  static resolutionWinner(market: MarketData): OrderOutcome | undefined {
+    if (!market.closed) return undefined;
+    const yes = market.outcomePrices[0] ?? 0;
+    const no = market.outcomePrices[1] ?? 1 - yes;
+    if (yes >= 0.999 && no <= 0.001) return 'YES';
+    if (no >= 0.999 && yes <= 0.001) return 'NO';
+    return undefined;
   }
 
   private handleMarketUpdate(data: MarketData): void {

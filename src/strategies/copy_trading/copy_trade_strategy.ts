@@ -8,8 +8,13 @@
    • Multi-whale following — track multiple addresses at once
    • Configurable copy modes: mirror (same direction) or inverse
    • Three sizing modes: fixed, proportional, half-Kelly
-   • Full exit management: TP / SL / trailing stop / time exit
-   • Per-whale & aggregate drawdown circuit breakers
+   • EXIT LAW (owner, 2026-11-14): NO stops, NO trailing stops, NO
+     take-profit, NO time exits. A copied position exits ONLY two ways:
+     (1) the whale itself exits (mirroring information, not a "stop"), or
+     (2) the market RESOLVES and the engine's settlement sweep redeems
+     the shares (winner $1.00/share). Winners ride to resolution — that
+     is where the copied edge actually pays. Whales are not scalpers.
+   • Per-whale & aggregate drawdown circuit breakers (entry-side only)
    • Daily volume / exposure caps
    • Market blacklist / whitelist
    • Cooldown after consecutive losses
@@ -86,18 +91,13 @@ export interface CopyTradeConfig {
   /** Cooldown after hitting max consecutive losses (seconds) */
   cooldown_after_loss_seconds: number;
 
-  /* ── Exit Parameters ── */
-  /** Take profit (basis points) */
-  take_profit_bps: number;
-  /** Stop loss (basis points) */
-  stop_loss_bps: number;
-  /** Trailing stop activates at this PnL (bps) */
-  trailing_stop_activate_bps: number;
-  /** Trailing stop deduction from peak (bps) */
-  trailing_stop_distance_bps: number;
-  /** Time-based exit (minutes) — 0 to disable */
-  time_exit_minutes: number;
-  /** Close when whale exits (mirror their sell) */
+  /* ── Exit — OWNER LAW 2026-11-14 ──
+   * NO stops, NO trailing stops, NO take-profit, NO time exits. The ONLY
+   * software exit is mirroring the whale's own sell; everything else rides
+   * to resolution where the engine's settlement sweep pays winners $1.00
+   * per share (see PaperWallet.settleResolved + Engine.settleResolvedPositions). */
+
+  /** Close when whale exits (mirror their sell) — the only SELL trigger */
   exit_on_whale_exit: boolean;
 
   /* ── Filters ── */
@@ -133,11 +133,9 @@ export const DEFAULT_COPY_TRADE_CONFIG: CopyTradeConfig = {
   max_drawdown_pct: 0.15,
   max_consecutive_losses: 5,
   cooldown_after_loss_seconds: 300,
-  take_profit_bps: 150,
-  stop_loss_bps: 100,
-  trailing_stop_activate_bps: 80,
-  trailing_stop_distance_bps: 30,
-  time_exit_minutes: 120,
+  /* EXIT LAW (owner 2026-11-14): no TP/SL/trailing/time exits exist on this
+     strategy. Winners ride to resolution ($1.00 redemption); the only sell
+     is mirroring the whale's own exit. */
   exit_on_whale_exit: true,
   blacklist_markets: [],
   whitelist_markets: [],
@@ -171,14 +169,9 @@ interface CopyPosition {
   entryPrice: number;
   entryTime: number;
   size: number;
-  peakPnlBps: number;
   whaleAddress: string;
   /** Whether the whale has already exited this market */
   whaleExited: boolean;
-  /** Bid/ask spread at entry, in bps of entry price. SLs are widened by
-   *  this: entries take the ASK while marks use the last/mid, so a fixed
-   *  tight SL would mechanically stop out on the half-spread and churn. */
-  entrySpreadBps: number;
 }
 
 /** Per-whale performance tracking */
@@ -449,7 +442,37 @@ export class CopyTradeStrategy extends BaseStrategy {
   /* ━━━━━━━━━━━━━━ Fill Tracking ━━━━━━━━━━━━━━ */
 
   override notifyFill(order: OrderRequest): void {
-    if (order.side !== 'BUY') return;
+    /* SELL fills (whale-exit mirrors): book the result and retire the
+       position. The engine passes the ACTUAL fill (price + filled size) —
+       partial fills shrink the position; the remainder keeps retrying. */
+    if (order.side === 'SELL') {
+      const pos = this.positions.get(order.marketId);
+      if (!pos || pos.outcome !== order.outcome) return;
+
+      const pnlBps = ((order.price - pos.entryPrice) / Math.max(pos.entryPrice, 0.001)) * 10_000;
+
+      if (order.size >= pos.size) {
+        this.recordTradeResult(pos.whaleAddress, pnlBps);
+        this.positions.delete(order.marketId);
+        logger.info({
+          strategy: this.name,
+          marketId: order.marketId,
+          whale: pos.whaleAddress.slice(0, 10),
+          pnlBps: pnlBps.toFixed(0),
+          price: order.price,
+          size: order.size,
+        }, 'COPY_TRADE whale-exit mirror filled — position closed');
+      } else {
+        pos.size -= order.size;
+        logger.info({
+          strategy: this.name,
+          marketId: order.marketId,
+          filled: order.size,
+          remaining: pos.size,
+        }, 'COPY_TRADE whale-exit mirror PARTIALLY filled — remainder retried next tick');
+      }
+      return;
+    }
 
     // Find the whale address from the pending data
     const whaleAddr = this.findWhaleForMarket(order.marketId) ?? 'unknown';
@@ -461,12 +484,8 @@ export class CopyTradeStrategy extends BaseStrategy {
       entryPrice: order.price,
       entryTime: Date.now(),
       size: order.size,
-      peakPnlBps: 0,
       whaleAddress: whaleAddr,
       whaleExited: false,
-      // Real spread at entry (ask − bid over entry). Falls back to 0 when
-      // the quote is missing/stale — never invented.
-      entrySpreadBps: this.entrySpreadBps(order.marketId, order.price),
     });
 
     // Update whale performance
@@ -479,81 +498,82 @@ export class CopyTradeStrategy extends BaseStrategy {
     consoleLog.success('STRATEGY', `[copy_trade] Copied whale ${whaleAddr.slice(0, 10)}… → ${order.side} ${order.outcome} ×${order.size} @ $${order.price.toFixed(4)} in market ${order.marketId.slice(0, 12)}…`);
   }
 
-  /* ━━━━━━━━━━━━━━ Position Management — Exits ━━━━━━━━━━━━━━ */
-
+  /* ━━━━━━━━━━━━━━ Position Management — Exits ━━━━━━━━━━━━━━
+     OWNER EXIT LAW (2026-11-14): NO stops, NO trailing stops, NO
+     take-profit, NO time exits — not at any PnL, not at any age. The price
+     of a prediction contract is not a stock price: its value converges to
+     $1 or $0 at resolution, and the copied whale's edge is realized THERE.
+     Scalping marks just donates the spread. The ONLY software exit is
+     mirroring the whale's own sell; every other position rides until the
+     engine's resolution sweep redeems it (onMarketResolved). */
   override managePositions(): void {
-    const now = Date.now();
+    if (!this.cfg.exit_on_whale_exit) return;
 
     for (const [marketId, pos] of this.positions) {
+      if (!pos.whaleExited) continue;
       const market = this.markets.get(marketId);
       if (!market) continue;
 
-      // Current price for the position's outcome
-      const currentPrice = pos.outcome === 'YES'
+      /* Price the SELL to actually CROSS the book: best bid for YES, the
+         NO mirror of the best ask (1 − ask). A mark-priced limit above
+         the bid silently no-fills and strands the shares forever — the
+         honest taker exit is the bid. */
+      const mark = pos.outcome === 'YES'
         ? market.outcomePrices[0]
         : (market.outcomePrices[1] ?? 1 - market.outcomePrices[0]);
+      let price = mark;
+      if (pos.outcome === 'YES' && market.bid > 0) price = market.bid;
+      else if (pos.outcome === 'NO' && market.ask > 0 && market.ask < 1) price = 1 - market.ask;
+      price = Number(Math.max(0.01, Math.min(0.99, price)).toFixed(4));
 
-      // PnL in basis points
-      const pnlBps = ((currentPrice - pos.entryPrice) / Math.max(pos.entryPrice, 0.001)) * 10_000;
-      const holdMin = (now - pos.entryTime) / 60_000;
+      this.pendingExits.push({
+        walletId: this.context?.wallet.walletId ?? 'unknown',
+        marketId,
+        outcome: pos.outcome,
+        side: 'SELL',
+        price,
+        size: pos.size,
+        strategy: this.name,
+      });
 
-      // Track peak for trailing stop
-      if (pnlBps > pos.peakPnlBps) pos.peakPnlBps = pnlBps;
-
-      let exitReason: string | undefined;
-
-      // 1. Take profit
-      if (pnlBps >= this.cfg.take_profit_bps) {
-        exitReason = `TP: +${pnlBps.toFixed(0)}bps`;
-      }
-      // 2. Stop loss — widened by the spread PAID at entry. Entries cross
-      //    the spread (taker ask) while marks use last/mid; without this,
-      //    every wide-spread market mechanically stop-outs on entry churn.
-      else if (pnlBps <= -(this.cfg.stop_loss_bps + pos.entrySpreadBps)) {
-        exitReason = `SL: ${pnlBps.toFixed(0)}bps (stop ${this.cfg.stop_loss_bps} + spread ${pos.entrySpreadBps}bps)`;
-      }
-      // 3. Trailing stop
-      else if (
-        pos.peakPnlBps >= this.cfg.trailing_stop_activate_bps &&
-        pnlBps < pos.peakPnlBps - this.cfg.trailing_stop_distance_bps
-      ) {
-        exitReason = `TRAIL: peak +${pos.peakPnlBps.toFixed(0)}, now ${pnlBps.toFixed(0)}bps`;
-      }
-      // 4. Time exit
-      else if (this.cfg.time_exit_minutes > 0 && holdMin >= this.cfg.time_exit_minutes) {
-        exitReason = `TIME: ${holdMin.toFixed(0)}min`;
-      }
-      // 5. Whale exited
-      else if (this.cfg.exit_on_whale_exit && pos.whaleExited) {
-        exitReason = `WHALE_EXIT: whale ${pos.whaleAddress.slice(0, 10)}… closed position`;
-      }
-
-      if (exitReason) {
-        this.pendingExits.push({
-          walletId: this.context?.wallet.walletId ?? 'unknown',
-          marketId,
-          outcome: pos.outcome,
-          side: 'SELL',
-          price: currentPrice,
-          size: pos.size,
-          strategy: this.name,
-        });
-
-        // Track win/loss for the whale
-        this.recordTradeResult(pos.whaleAddress, pnlBps);
-        this.positions.delete(marketId);
-
-        logger.info({
-          strategy: this.name,
-          marketId,
-          outcome: pos.outcome,
-          reason: exitReason,
-          pnlBps: pnlBps.toFixed(0),
-          whale: pos.whaleAddress.slice(0, 10),
-        }, `COPY_TRADE exit: ${exitReason}`);
-        consoleLog.info('STRATEGY', `[copy_trade] Exit ${marketId.slice(0, 12)}… — ${exitReason}`);
-      }
+      /* The position is NOT deleted here. It leaves this map only on the
+         SELL fill (notifyFill) or on resolution (onMarketResolved) — an
+         unfilled exit re-queues next tick at the fresh bid, so a transient
+         empty book can never orphan the shares. */
+      logger.info({
+        strategy: this.name,
+        marketId,
+        whale: pos.whaleAddress.slice(0, 10),
+        price,
+        size: pos.size,
+      }, 'COPY_TRADE exit queued: whale exited — mirroring their sell at the bid');
     }
+  }
+
+  /** Resolution hook (engine → settlement sweep). The wallet has already
+   *  redeemed the shares ($1 winner / $0 loser); this books the result
+   *  against the whale and clears lane tracking. This — not a take-profit
+   *  — is where a winning trade is realized under the owner's exit law. */
+  override onMarketResolved(marketId: string, winningOutcome: OrderOutcome): void {
+    const pos = this.positions.get(marketId);
+    if (!pos) return;
+
+    const payout = pos.outcome === winningOutcome ? 1 : 0;
+    const pnlBps = ((payout - pos.entryPrice) / Math.max(pos.entryPrice, 0.001)) * 10_000;
+    this.recordTradeResult(pos.whaleAddress, pnlBps);
+    this.positions.delete(marketId);
+
+    logger.info({
+      strategy: this.name,
+      marketId,
+      outcome: pos.outcome,
+      winningOutcome,
+      pnlBps: pnlBps.toFixed(0),
+      whale: pos.whaleAddress.slice(0, 10),
+    }, payout > 0
+      ? 'COPY_TRADE RESOLVED — held to resolution, WON (redeemed $1.00/share)'
+      : 'COPY_TRADE RESOLVED — held to resolution, LOST (redeemed $0)');
+    consoleLog.info('STRATEGY', `[copy_trade] ${marketId.slice(0, 12)}… resolved ${payout > 0 ? 'WIN ✅' : 'LOSS ❌'} (${pnlBps.toFixed(0)}bps, held from whale ${pos.whaleAddress.slice(0, 10)}…)`);
   }
 
   /* ━━━━━━━━━━━━━━ Data API Polling ━━━━━━━━━━━━━━ */
@@ -852,14 +872,6 @@ export class CopyTradeStrategy extends BaseStrategy {
     return undefined;
   }
 
-  /** Spread paid at entry, in bps of the entry price (0 when unknown). */
-  private entrySpreadBps(marketId: string, entryPrice: number): number {
-    const m = this.markets.get(marketId);
-    if (!m || entryPrice <= 0) return 0;
-    if (!(m.bid > 0) || !(m.ask > m.bid)) return 0;
-    return Math.round(((m.ask - m.bid) / entryPrice) * 10_000);
-  }
-
   private getTotalTradesCopied(): number {
     let total = 0;
     for (const perf of this.whalePerf.values()) {
@@ -923,11 +935,9 @@ export class CopyTradeStrategy extends BaseStrategy {
       max_drawdown_pct: (raw.max_drawdown_pct as number) ?? d.max_drawdown_pct,
       max_consecutive_losses: (raw.max_consecutive_losses as number) ?? d.max_consecutive_losses,
       cooldown_after_loss_seconds: (raw.cooldown_after_loss_seconds as number) ?? d.cooldown_after_loss_seconds,
-      take_profit_bps: (raw.take_profit_bps as number) ?? d.take_profit_bps,
-      stop_loss_bps: (raw.stop_loss_bps as number) ?? d.stop_loss_bps,
-      trailing_stop_activate_bps: (raw.trailing_stop_activate_bps as number) ?? d.trailing_stop_activate_bps,
-      trailing_stop_distance_bps: (raw.trailing_stop_distance_bps as number) ?? d.trailing_stop_distance_bps,
-      time_exit_minutes: (raw.time_exit_minutes as number) ?? d.time_exit_minutes,
+      /* EXIT LAW (owner 2026-11-14): take_profit_bps / stop_loss_bps /
+         trailing_stop_* / time_exit_minutes are DELIBERATELY absent —
+         legacy config keys are ignored, never honored. */
       exit_on_whale_exit: (raw.exit_on_whale_exit as boolean) ?? d.exit_on_whale_exit,
       blacklist_markets: arr(raw.blacklist_markets, d.blacklist_markets),
       whitelist_markets: arr(raw.whitelist_markets, d.whitelist_markets),

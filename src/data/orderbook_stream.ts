@@ -154,6 +154,7 @@ export class OrderbookStream extends EventEmitter {
         volume24h: parseNum(m.volume24hr) || 0,
         liquidity: parseNum(m.liquidityNum) || 0,
         timestamp: Date.now(),
+        closed: m.closed === true,
       };
     } catch (err) {
       logger.warn({ marketId, err: (err as Error).message }, 'OrderbookStream.ensureMarket gamma fetch failed');

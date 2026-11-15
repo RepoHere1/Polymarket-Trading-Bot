@@ -82,6 +82,48 @@ export class PaperWallet {
     this.onStateChange?.();
   }
 
+  /**
+   * Settle held shares of a RESOLVED market at the redemption payout:
+   * the winning outcome pays $1.00/share, the losing outcome $0.
+   * Redemption carries no fee on Polymarket (makers/redeemers pay nothing).
+   * Returns true when at least one position was settled. This is how
+   * hold-to-resolution positions realize their PnL — the honest mirror of
+   * the exchange's own redemption flow (OWNER EXIT LAW 2026-11-14).
+   */
+  settleResolved(marketId: string, winningOutcome: 'YES' | 'NO'): boolean {
+    const held = this.state.openPositions.filter((p) => p.marketId === marketId);
+    if (held.length === 0) return false;
+
+    for (const pos of held) {
+      const payout = pos.outcome === winningOutcome ? 1 : 0;
+      const notional = pos.size * payout;
+      const realized = (payout - pos.avgPrice) * pos.size;
+      pos.realizedPnl += realized;
+      this.state.availableBalance += notional; // redemption credit, zero fee
+      const timestamp = Date.now();
+      const orderId = `paper-${this.state.walletId}-settle-${++this.orderSeq}-${timestamp}`;
+      this.state.openPositions = this.state.openPositions.filter((p) => p !== pos);
+      this.recordTrade({
+        orderId,
+        marketId,
+        outcome: pos.outcome,
+        side: 'SELL',
+        price: payout,
+        size: pos.size,
+        notional,
+        fee: 0,
+        pnl: realized,
+        timestamp,
+      });
+      consoleLog.success(
+        'FILL',
+        `[${this.state.walletId}] RESOLUTION ${pos.outcome === winningOutcome ? 'WON' : 'LOST'} — ${pos.outcome} ×${pos.size} redeemed @ $${payout.toFixed(2)} -> PnL $${realized.toFixed(4)} | Bal $${this.state.availableBalance.toFixed(2)}`,
+        { walletId: this.state.walletId, marketId, outcome: pos.outcome, payout, size: pos.size, pnl: realized },
+      );
+    }
+    return true;
+  }
+
   getDisplayName(): string {
     return this.displayName;
   }

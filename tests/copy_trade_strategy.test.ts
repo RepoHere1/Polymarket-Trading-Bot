@@ -487,9 +487,11 @@ describe('CopyTradeStrategy — Filters', () => {
 });
 
 /* ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-   6. POSITION MANAGEMENT — EXITS
+   6. POSITION MANAGEMENT — EXITS (OWNER EXIT LAW 2026-11-14)
+   NO stops, NO trailing, NO take-profit, NO time exits. Whale-exit
+   mirror (priced at the bid) or resolution settlement — nothing else.
    ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ */
-describe('CopyTradeStrategy — Exit Logic', () => {
+describe('CopyTradeStrategy — Exit Logic (owner law: hold to resolution)', () => {
   async function setupWithPosition(cfgOverrides: Partial<CopyTradeConfig> = {}): Promise<CopyTradeStrategy> {
     const s = createStrategy({ poll_interval_seconds: 0, ...cfgOverrides });
     s.onMarketUpdate(mkMarket());
@@ -511,39 +513,37 @@ describe('CopyTradeStrategy — Exit Logic', () => {
     return s;
   }
 
-  it('exits on take profit', async () => {
-    const s = await setupWithPosition({ take_profit_bps: 100 });
+  it('rides a massive winner — NO take-profit exit (owner law)', async () => {
+    const s = await setupWithPosition();
 
-    // Price moved up significantly → TP
-    s.onMarketUpdate(mkMarket({ outcomePrices: [0.72, 0.28] })); // +20% from 0.60
+    // +55% from the 0.61 entry — the old TP at +1.5% sold exactly this
+    s.onMarketUpdate(mkMarket({ outcomePrices: [0.95, 0.05], bid: 0.94, ask: 0.96 }));
     s.managePositions();
-    const exits = s.drainExitOrders();
-    expect(exits.length).toBe(1);
-    expect(exits[0].side).toBe('SELL');
+    expect(s.drainExitOrders().length).toBe(0);  // no sell, no matter the profit
+    expect(s.getPositions().size).toBe(1);       // the winner keeps riding to resolution
   });
 
-  it('exits on stop loss', async () => {
-    const s = await setupWithPosition({ stop_loss_bps: 50 });
+  it('holds through a collapse — NO stop loss, NO trailing stop (owner law)', async () => {
+    const s = await setupWithPosition();
 
-    // Price dropped
-    s.onMarketUpdate(mkMarket({ outcomePrices: [0.55, 0.45] })); // -8.3%
+    // −75% from entry — the old SL/trailing liquidated exactly this
+    s.onMarketUpdate(mkMarket({ outcomePrices: [0.15, 0.85], bid: 0.14, ask: 0.16 }));
     s.managePositions();
-    const exits = s.drainExitOrders();
-    expect(exits.length).toBe(1);
+    expect(s.drainExitOrders().length).toBe(0);  // no mechanical exit, ever
+    expect(s.getPositions().size).toBe(1);
   });
 
-  it('exits on time expiry', async () => {
-    const s = await setupWithPosition({ time_exit_minutes: 0.0001 }); // ~6ms
+  it('holds past any age — NO time exit (owner law)', async () => {
+    const s = await setupWithPosition();
 
-    // Wait enough for the hold time to exceed threshold
-    await new Promise((r) => setTimeout(r, 50));
+    await new Promise((r) => setTimeout(r, 30)); // any age — time exits are banned
     s.onMarketUpdate(mkMarket());
     s.managePositions();
-    const exits = s.drainExitOrders();
-    expect(exits.length).toBe(1);
+    expect(s.drainExitOrders().length).toBe(0);
+    expect(s.getPositions().size).toBe(1);
   });
 
-  it('exits when whale exits', async () => {
+  it('exits ONLY when the whale exits — SELL priced at the bid so it actually crosses', async () => {
     const s = await setupWithPosition({ exit_on_whale_exit: true });
 
     // Simulate whale sell in same market
@@ -558,11 +558,132 @@ describe('CopyTradeStrategy — Exit Logic', () => {
     });
     await s.onTimer();
 
-    // managePositions should detect the whale exit
-    s.onMarketUpdate(mkMarket());
+    s.onMarketUpdate(mkMarket()); // bid 0.59 / ask 0.61
     s.managePositions();
     const exits = s.drainExitOrders();
     expect(exits.length).toBe(1);
+    expect(exits[0].side).toBe('SELL');
+    expect(exits[0].price).toBe(0.59);   // the bid — a mark-priced SELL silently no-fills and strands shares
+    expect(s.getPositions().size).toBe(1); // retained until the SELL actually fills
+  });
+
+  it('prices the whale-exit mirror for a NO position at 1 − ask', async () => {
+    // Whale buys NO → copy holds NO; NO's honest taker exit = 1 − YES ask
+    const s = createStrategy({ poll_interval_seconds: 0 });
+    s.onMarketUpdate(mkMarket());
+
+    fetchMock.mockResolvedValue({
+      ok: true,
+      json: async () => mkApiTrades([{ hash: 'tx-no', side: 'BUY', conditionId: 'mkt-1', outcome: 'No' }]),
+    });
+    await s.onTimer();
+    const orders = s.sizePositions(s.generateSignals());
+    expect(orders.length).toBe(1);
+    expect(orders[0].outcome).toBe('NO');
+    s.notifyFill(orders[0]);
+
+    fetchMock.mockResolvedValue({
+      ok: true,
+      json: async () => mkApiTrades([{ hash: 'tx-no-exit', side: 'SELL', conditionId: 'mkt-1', outcome: 'No', wallet: WHALE_A }]),
+    });
+    await s.onTimer();
+
+    s.onMarketUpdate(mkMarket()); // YES ask 0.61 → NO exit = 0.39
+    s.managePositions();
+    const exits = s.drainExitOrders();
+    expect(exits.length).toBe(1);
+    expect(exits[0].outcome).toBe('NO');
+    expect(exits[0].price).toBeCloseTo(1 - 0.61, 4);
+  });
+
+  it('re-queues an unfilled whale-exit sell at the FRESH bid next tick (no orphaned shares)', async () => {
+    const s = await setupWithPosition({ exit_on_whale_exit: true });
+
+    fetchMock.mockResolvedValue({
+      ok: true,
+      json: async () => mkApiTrades([{ hash: 'tx-exit2', side: 'SELL', conditionId: 'mkt-1', wallet: WHALE_A }]),
+    });
+    await s.onTimer();
+
+    s.onMarketUpdate(mkMarket());
+    s.managePositions();
+    expect(s.drainExitOrders().length).toBe(1); // first attempt (no fill in this test)
+
+    s.onMarketUpdate(mkMarket({ bid: 0.55, ask: 0.57, outcomePrices: [0.56, 0.44] }));
+    s.managePositions();
+    const retry = s.drainExitOrders();
+    expect(retry.length).toBe(1);      // retried, never orphaned
+    expect(retry[0].price).toBe(0.55); // at the fresh bid
+    expect(s.getPositions().size).toBe(1);
+  });
+
+  it('the whale-exit SELL fill closes the position and books the result against the whale', async () => {
+    const s = await setupWithPosition({ exit_on_whale_exit: true });
+
+    fetchMock.mockResolvedValue({
+      ok: true,
+      json: async () => mkApiTrades([{ hash: 'tx-exit3', side: 'SELL', conditionId: 'mkt-1', wallet: WHALE_A }]),
+    });
+    await s.onTimer();
+
+    s.onMarketUpdate(mkMarket());
+    s.managePositions();
+    const [exit] = s.drainExitOrders();
+    expect(exit).toBeDefined();
+
+    // Engine reports the ACTUAL fill back through notifyFill
+    s.notifyFill({ ...exit, price: 0.59, size: exit.size });
+    expect(s.getPositions().size).toBe(0);
+
+    const perf = s.getWhalePerformance().get(WHALE_A.toLowerCase());
+    expect(perf?.wins + perf?.losses).toBe(1); // result booked (0.61 → 0.59 = loss)
+    expect(perf?.losses).toBe(1);
+  });
+
+  it('a partial whale-exit fill shrinks the position; the remainder stays managed', async () => {
+    const s = await setupWithPosition({ exit_on_whale_exit: true });
+
+    fetchMock.mockResolvedValue({
+      ok: true,
+      json: async () => mkApiTrades([{ hash: 'tx-exit4', side: 'SELL', conditionId: 'mkt-1', wallet: WHALE_A }]),
+    });
+    await s.onTimer();
+
+    s.onMarketUpdate(mkMarket());
+    s.managePositions();
+    const [exit] = s.drainExitOrders();
+    expect(exit).toBeDefined();
+
+    s.notifyFill({ ...exit, price: 0.59, size: Math.max(1, Math.floor(exit.size / 2)) }); // half filled
+    expect(s.getPositions().size).toBe(1); // remainder still tracked and retried
+  });
+
+  it('RESOLUTION wins are realized at $1.00 — not sold early (owner law)', async () => {
+    const s = await setupWithPosition();
+
+    // Entry YES @ 0.61; market resolves YES → +64% realized at redemption
+    s.onMarketResolved('mkt-1', 'YES');
+    expect(s.getPositions().size).toBe(0);
+
+    const perf = s.getWhalePerformance().get(WHALE_A.toLowerCase());
+    expect(perf?.wins).toBe(1);
+    expect(perf?.losses).toBe(0);
+    expect(perf?.totalPnlBps).toBeGreaterThan(6000); // (1 − 0.61)/0.61 ≈ +6393 bps — the REAL winner's payoff
+  });
+
+  it('RESOLUTION losses are booked at $0 without ever having sold the dip', async () => {
+    const s = await setupWithPosition();
+
+    // Price collapses mid-hold — the law forbids selling it; then it resolves NO
+    s.onMarketUpdate(mkMarket({ outcomePrices: [0.10, 0.90], bid: 0.09, ask: 0.11 }));
+    s.managePositions();
+    expect(s.drainExitOrders().length).toBe(0);
+
+    s.onMarketResolved('mkt-1', 'NO');
+    expect(s.getPositions().size).toBe(0);
+    const perf = s.getWhalePerformance().get(WHALE_A.toLowerCase());
+    expect(perf?.losses).toBe(1);
+    expect(perf?.totalPnlBps).toBeLessThanOrEqual(-10000); // −100% — the honest binary outcome
   });
 
   it('does not exit when whale exit detection is disabled', async () => {
@@ -577,7 +698,7 @@ describe('CopyTradeStrategy — Exit Logic', () => {
     s.onMarketUpdate(mkMarket());
     s.managePositions();
     const exits = s.drainExitOrders();
-    expect(exits.length).toBe(0); // no exit — price hasn't moved enough for TP/SL
+    expect(exits.length).toBe(0); // pure hold-to-resolution lane
   });
 });
 
@@ -653,10 +774,10 @@ describe('CopyTradeStrategy — Risk Management', () => {
       poll_interval_seconds: 0,
       max_consecutive_losses: 2,
       cooldown_after_loss_seconds: 999,
-      stop_loss_bps: 10,
     });
 
-    // Simulate 2 losing trades
+    // Two copied positions that both resolve AGAINST the whale — the only
+    // honest loss path now that mechanical exits are banned (owner law)
     for (let i = 0; i < 2; i++) {
       const mktId = `mkt-loss-${i}`;
       s.onMarketUpdate(mkMarket({ marketId: mktId }));
@@ -672,10 +793,8 @@ describe('CopyTradeStrategy — Risk Management', () => {
       const orders = s.sizePositions(s.generateSignals());
       if (orders.length > 0) {
         s.notifyFill(orders[0]);
-        // Price drops → stop loss
-        s.onMarketUpdate(mkMarket({ marketId: mktId, outcomePrices: [0.50, 0.50] }));
-        s.managePositions();
-        s.drainExitOrders();
+        // Whale bought YES, market resolved NO → full loss at redemption
+        s.onMarketResolved(mktId, 'NO');
       }
     }
 

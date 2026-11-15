@@ -78,6 +78,8 @@ export interface MarketData {
   timestamp: number;
   /** ISO-8601 end / resolution date from Gamma (may be absent) */
   endDate?: string;
+  /** Gamma `closed` — trading closed on this market (resolution at/near). */
+  closed?: boolean;
   /** Gamma event ID – used for correlation / cluster grouping */
   eventId?: string;
   /** Gamma event slug – human-readable event identifier */

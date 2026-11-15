@@ -95,6 +95,56 @@ describe('PaperWallet (real book fills)', () => {
   });
 });
 
+describe('PaperWallet.settleResolved (resolution redemption — owner exit law 2026-11-14)', () => {
+  it('redeems a WON position at $1.00/share with zero fee and books the PnL', async () => {
+    const w = wallet(dataFor(book));
+    await w.placeOrder({ marketId: 'mkt-1', outcome: 'YES', side: 'BUY', price: 0.6, size: 10 }); // fills @ 0.5
+    const before = w.getState().availableBalance;
+
+    expect(w.settleResolved('mkt-1', 'YES')).toBe(true);
+
+    const s = w.getState();
+    expect(s.openPositions).toHaveLength(0);
+    expect(s.availableBalance).toBeCloseTo(before + 10, 6); // 10 shares × $1.00
+    expect(s.realizedPnl).toBeCloseTo(5, 6);                // (1 − 0.5) × 10, fee 0 on both legs
+    const trades = w.getTradeHistory();
+    expect(trades).toHaveLength(2);
+    expect(trades[1].price).toBe(1);
+    expect(trades[1].fee).toBe(0);
+    expect(trades[1].realizedPnl).toBeCloseTo(5, 6);
+  });
+
+  it('redeems a LOST position at $0.00 — the full cost is the loss', async () => {
+    const w = wallet(dataFor(book));
+    await w.placeOrder({ marketId: 'mkt-1', outcome: 'YES', side: 'BUY', price: 0.6, size: 10 }); // @ 0.5
+    const before = w.getState().availableBalance;
+
+    expect(w.settleResolved('mkt-1', 'NO')).toBe(true);
+
+    const s = w.getState();
+    expect(s.openPositions).toHaveLength(0);
+    expect(s.availableBalance).toBeCloseTo(before, 6);  // nothing credited
+    expect(s.realizedPnl).toBeCloseTo(-5, 6);           // (0 − 0.5) × 10
+  });
+
+  it('is a no-op for markets the wallet holds nothing in', () => {
+    const w = wallet(undefined);
+    expect(w.settleResolved('mkt-none', 'YES')).toBe(false);
+    expect(w.getState().availableBalance).toBe(1000);
+    expect(w.getTradeHistory()).toHaveLength(0);
+  });
+
+  it('does not double-settle — a second call finds no position', async () => {
+    const w = wallet(dataFor(book));
+    await w.placeOrder({ marketId: 'mkt-1', outcome: 'YES', side: 'BUY', price: 0.6, size: 10 });
+    expect(w.settleResolved('mkt-1', 'YES')).toBe(true);
+    const settled = w.getState().availableBalance;
+    expect(w.settleResolved('mkt-1', 'YES')).toBe(false);
+    expect(w.getState().availableBalance).toBeCloseTo(settled, 6);
+    expect(w.getTradeHistory()).toHaveLength(2); // buy + exactly one settlement
+  });
+});
+
 describe('PaperWallet.setBalance (dashboard override)', () => {
   it('sets the available cash balance to any explicit value', () => {
     const w = wallet(undefined);
