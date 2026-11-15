@@ -62,6 +62,16 @@ any state.
   a wallet removed from `config.yaml` can never resurrect (zombie guard).
 - The KillSwitch blocks ORDERS only when the owner activates it. It never
   touches lane state.
+- The bot PROCESS is supervised by the Windows scheduled task
+  `PolymarketBotSupervisor` (`supervise_bot.ps1`, owner demand 2026-11-15):
+  it health-checks the dashboard every 30 s, relaunches a dead or wedged
+  bot via `start_bot_detached.ps1` (PAPER unless started with -Live), comes
+  up at boot/logon, and Task Scheduler restarts the supervisor itself if it
+  ever exits. Agents may kill/restart the node process (the supervisor
+  will restore it within ~2 min) but must NOT kill, disable, or duplicate
+  the supervisor task. A duplicate bot start is HARMLESS by design: the
+  app-level EADDRINUSE handler exits the duplicate with a clear message —
+  it does NOT mean the bot is down.
 
 ## LIVE wiring facts (verified 2026-11-11)
 
