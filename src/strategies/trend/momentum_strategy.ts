@@ -45,13 +45,10 @@ const ADX_MIN         = 0.15;
 const MA_CROSS_MIN_BPS = 10;
 const HISTORY_LENGTH  = 30;
 
-/* ── Exit parameters ── */
-const TP_BPS          = 100;
-const SL_BPS          = 80;
-const TRAIL_ACTIVATE  = 60;
-const TRAIL_DEDUCT    = 25;
+/* ── Exit parameters (OWNER EXIT LAW 2026-11-14: NO TP, NO SL, NO trailing,
+      NO time exit — the only price exit is a genuine trend REVERSAL signal;
+      everything else rides to resolution via the engine settlement sweep) ── */
 const TREND_REVERSAL_GAP = 0.004;
-const TIME_EXIT_MIN   = 45;
 
 interface PriceVolume {
   price: number;
@@ -64,9 +61,7 @@ interface MomentumPosition {
   outcome: 'YES' | 'NO';
   side: 'BUY' | 'SELL';
   entryPrice: number;
-  entryTime: number;
   size: number;
-  peakPnlBps: number;
   direction: 'BULL' | 'BEAR';
 }
 
@@ -107,9 +102,7 @@ export class MomentumStrategy extends BaseStrategy {
       outcome: order.outcome,
       side: order.side,
       entryPrice: order.price,
-      entryTime: Date.now(),
       size: order.size,
-      peakPnlBps: 0,
       direction: order.outcome === 'YES' ? 'BULL' : 'BEAR',
     });
   }
@@ -308,10 +301,13 @@ export class MomentumStrategy extends BaseStrategy {
     return;
   }
 
-  /** Exit logic: TP, SL, trailing, time, trend reversal */
+  /** Exit logic (OWNER EXIT LAW 2026-11-14): NO TP, NO SL, NO trailing stop,
+   *  NO time exit. The ONLY price exit is a genuine trend REVERSAL — the
+   *  signal this position was bought on is gone. Everything else rides to
+   *  market resolution, where the engine's settlement sweep redeems it.
+   *  Exits are priced to cross the book (YES → best bid, NO → 1 − ask),
+   *  never at a mark that would silently no-fill. */
   override managePositions(): void {
-    const now = Date.now();
-
     for (const [marketId, pos] of this.managedPositions) {
       const market = this.markets.get(marketId);
       if (!market) continue;
@@ -321,55 +317,36 @@ export class MomentumStrategy extends BaseStrategy {
         ? market.outcomePrices[0]
         : (market.outcomePrices[1] ?? 1 - market.outcomePrices[0]);
 
-      // PnL in bps — direction-aware
+      // PnL in bps — direction-aware (logged only; NEVER an exit trigger)
       const pnlBps = pos.direction === 'BULL'
         ? ((currentPrice - pos.entryPrice) / Math.max(pos.entryPrice, 0.001)) * 10_000
         : ((pos.entryPrice - currentPrice) / Math.max(pos.entryPrice, 0.001)) * 10_000;
 
-      const holdMin = (now - pos.entryTime) / 60_000;
-
-      // Track peak PnL for trailing stop
-      if (pnlBps > pos.peakPnlBps) pos.peakPnlBps = pnlBps;
-
+      // The ONLY exit: trend reversal (short MA crossed against the position)
       let exitReason: string | undefined;
-
-      // 1. Take profit
-      if (pnlBps >= TP_BPS) {
-        exitReason = `TP: +${pnlBps.toFixed(0)}bps`;
-      }
-      // 2. Stop loss
-      else if (pnlBps <= -SL_BPS) {
-        exitReason = `SL: ${pnlBps.toFixed(0)}bps`;
-      }
-      // 3. Trailing stop
-      else if (pos.peakPnlBps >= TRAIL_ACTIVATE && pnlBps < pos.peakPnlBps - TRAIL_DEDUCT) {
-        exitReason = `TRAIL: peak +${pos.peakPnlBps.toFixed(0)}, now ${pnlBps.toFixed(0)}bps`;
-      }
-      // 4. Time exit
-      else if (holdMin >= TIME_EXIT_MIN) {
-        exitReason = `TIME: ${holdMin.toFixed(0)}min`;
-      }
-      // 5. Trend reversal
-      else {
-        const prices = (this.priceHistory.get(marketId) ?? []).map(h => h.price);
-        if (prices.length >= MED_WINDOW) {
-          const shortMa = this.sma(prices, SHORT_WINDOW);
-          const medMa = this.sma(prices, MED_WINDOW);
-          if (pos.direction === 'BULL' && shortMa < medMa - TREND_REVERSAL_GAP) {
-            exitReason = `REVERSAL: short ${shortMa.toFixed(4)} < med ${medMa.toFixed(4)}`;
-          } else if (pos.direction === 'BEAR' && shortMa > medMa + TREND_REVERSAL_GAP) {
-            exitReason = `REVERSAL: short ${shortMa.toFixed(4)} > med ${medMa.toFixed(4)}`;
-          }
+      const prices = (this.priceHistory.get(marketId) ?? []).map(h => h.price);
+      if (prices.length >= MED_WINDOW) {
+        const shortMa = this.sma(prices, SHORT_WINDOW);
+        const medMa = this.sma(prices, MED_WINDOW);
+        if (pos.direction === 'BULL' && shortMa < medMa - TREND_REVERSAL_GAP) {
+          exitReason = `REVERSAL: short ${shortMa.toFixed(4)} < med ${medMa.toFixed(4)}`;
+        } else if (pos.direction === 'BEAR' && shortMa > medMa + TREND_REVERSAL_GAP) {
+          exitReason = `REVERSAL: short ${shortMa.toFixed(4)} > med ${medMa.toFixed(4)}`;
         }
       }
 
       if (exitReason) {
+        // Honest taker exit — sell into the real bid (NO bid = 1 − YES ask).
+        // No real bid on the book → no honest exit price → hold and retry.
+        const bid = pos.outcome === 'YES' ? market.bid : 1 - market.ask;
+        if (!(bid > 0)) continue;
+
         this.pendingExits.push({
           walletId: this.context?.wallet.walletId ?? 'unknown',
           marketId,
           outcome: pos.outcome,
           side: 'SELL',
-          price: currentPrice,
+          price: Number(bid.toFixed(4)),
           size: pos.size,
           strategy: this.name,
         });
@@ -382,6 +359,11 @@ export class MomentumStrategy extends BaseStrategy {
         );
       }
     }
+  }
+
+  /** Resolution cleanup: the engine redeemed this market — drop tracking. */
+  override onMarketResolved(marketId: string): void {
+    this.managedPositions.delete(marketId);
   }
 
   /* ━━━━━━ Technical Indicator Helpers ━━━━━━ */

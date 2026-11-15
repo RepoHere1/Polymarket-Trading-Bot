@@ -14,11 +14,11 @@ import { logger } from '../../reporting/logs';
    5. Order-flow imbalance – bid vs ask side depth proxy
    6. Cross-market validation – compare with related event markets
 
-   Position management:
-   • Kelly-inspired sizing with max position constraints
-   • Time-based exit (mispricing should correct within 20 min)
-   • Profit-taking at 60 bps, stop-loss at 80 bps
-   • Trailing stop after 40 bps gain
+    Position management (OWNER EXIT LAW 2026-11-14):
+    � Kelly-inspired sizing with max position constraints
+    � NO take-profit, stop-loss, trailing stop, or time exit
+    � Only exit: SPREAD_NORMAL � the measured mispricing closed
+    � Everything else rides to resolution (engine settlement sweep)
    ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ */
 
 const MIN_VOLUME = 1_000;
@@ -43,8 +43,6 @@ interface MispricingPosition {
   entryPrice: number;
   size: number;
   entryTime: number;
-  mispricingScore: number;
-  peakBps: number;
 }
 
 export class MispricingArbitrageStrategy extends BaseStrategy {
@@ -97,8 +95,6 @@ export class MispricingArbitrageStrategy extends BaseStrategy {
         entryPrice: pos.avgPrice,
         size: pos.size,
         entryTime: Date.now(),
-        mispricingScore: 0,
-        peakBps: 0,
       });
     }
     if (orphans.length > 0) {
@@ -245,8 +241,6 @@ export class MispricingArbitrageStrategy extends BaseStrategy {
       entryPrice: order.price,
       size: order.size,
       entryTime: Date.now(),
-      mispricingScore: 0,
-      peakBps: 0,
     });
   }
 
@@ -255,7 +249,13 @@ export class MispricingArbitrageStrategy extends BaseStrategy {
     return;
   }
 
-  /* ── Manage positions ───────────────────────────────────────── */
+  /* -- Manage positions (OWNER EXIT LAW 2026-11-14) ------------------
+     NO take-profit, NO stop-loss, NO trailing stop, NO time exit -
+     adopted restart orphans included. The ONLY exit is SPREAD_NORMAL:
+     the measured mispricing closed (spread tightened after 2 min).
+     Everything else rides to resolution; the engine's settlement sweep
+     redeems and calls onMarketResolved. Exits are priced to cross the
+     real book (YES -> best bid, NO -> 1 - ask), never a mark price. */
   override managePositions(): void {
     const toRemove: number[] = [];
 
@@ -264,57 +264,35 @@ export class MispricingArbitrageStrategy extends BaseStrategy {
       const market = this.markets.get(pos.marketId);
       if (!market) continue;
 
-      const currentPrice = pos.outcome === 'YES'
-        ? market.outcomePrices[0]
-        : market.outcomePrices[1];
-
-      const edgeBps = pos.side === 'BUY'
-        ? (currentPrice - pos.entryPrice) * 10_000
-        : (pos.entryPrice - currentPrice) * 10_000;
-
-      pos.peakBps = Math.max(pos.peakBps, edgeBps);
+      // The ONLY exit: the mispricing closed (signal exit, not a stop)
       const holdingMin = (Date.now() - pos.entryTime) / 60_000;
+      if (!(market.spread < 0.003 && holdingMin > 2)) continue;
 
-      let exitReason: string | undefined;
+      // Honest taker exit - sell into the real bid (NO bid = 1 - YES ask).
+      // No real bid on the book -> no honest exit price -> hold and retry.
+      const bid = pos.outcome === 'YES' ? market.bid : 1 - market.ask;
+      if (!(bid > 0)) continue;
 
-      // 1. Take profit at 100 bps
-      if (edgeBps >= 100) { exitReason = 'TAKE_PROFIT'; }
-
-      // 2. Stop-loss at 60 bps adverse
-      if (!exitReason && edgeBps <= -60) { exitReason = 'STOP_LOSS'; }
-
-      // 3. Trailing stop: was up 50+ bps, dropped 25 from peak
-      if (!exitReason && pos.peakBps > 50 && edgeBps < pos.peakBps - 25) {
-        exitReason = 'TRAILING_STOP';
-      }
-
-      // 4. Time exit: mispricings should correct within 15 min
-      if (!exitReason && holdingMin > 15) { exitReason = 'TIME_EXIT'; }
-
-      // 5. Spread normalized: no longer mispriced
-      if (!exitReason && market.spread < 0.003 && holdingMin > 2) {
-        exitReason = 'SPREAD_NORMAL';
-      }
-
-      if (exitReason) {
-        toRemove.push(i);
-
-        const exitSide: 'BUY' | 'SELL' = pos.side === 'BUY' ? 'SELL' : 'BUY';
-        this.pendingExits.push({
-          walletId: this.context?.wallet.walletId ?? 'unknown',
-          marketId: pos.marketId,
-          outcome: pos.outcome,
-          side: exitSide,
-          price: currentPrice,
-          size: pos.size,
-          strategy: this.name,
-        });
-      }
+      toRemove.push(i);
+      this.pendingExits.push({
+        walletId: this.context?.wallet.walletId ?? 'unknown',
+        marketId: pos.marketId,
+        outcome: pos.outcome,
+        side: 'SELL',
+        price: Number(bid.toFixed(4)),
+        size: pos.size,
+        strategy: this.name,
+      });
     }
 
     for (let i = toRemove.length - 1; i >= 0; i--) {
       this.positions.splice(toRemove[i], 1);
     }
+  }
+
+  /** Resolution cleanup: the engine redeemed this market - drop tracking. */
+  override onMarketResolved(marketId: string): void {
+    this.positions = this.positions.filter((p) => p.marketId !== marketId);
   }
 
   /* ── Multi-factor mispricing score ──────────────────────────── */

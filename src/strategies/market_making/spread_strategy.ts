@@ -201,7 +201,6 @@ export class SpreadStrategy extends BaseStrategy {
       if (netYes <= 0) continue;     // nothing to unwind
 
       const spread = market.ask - market.bid;
-      const yesPrice = market.outcomePrices[0];
       const currentAsk = market.ask;
 
       let exitReason: string | undefined;
@@ -213,11 +212,9 @@ export class SpreadStrategy extends BaseStrategy {
         exitSize = netYes;
       }
 
-      // 2. Market approaching resolution → full flatten
-      if (!exitReason && (yesPrice > 0.95 || yesPrice < 0.05)) {
-        exitReason = 'NEAR_RESOLUTION';
-        exitSize = netYes;
-      }
+      // 2. (OWNER EXIT LAW 2026-11-14: the old NEAR_RESOLUTION flatten is
+      //    GONE — inventory near resolution rides to redemption, $1.00/share,
+      //    instead of being dumped at ~0.95.)
 
       // 3. Inventory exceeds max → trim to max
       if (!exitReason && netYes > this.maxInventoryPerMarket) {
@@ -225,14 +222,8 @@ export class SpreadStrategy extends BaseStrategy {
         exitSize = netYes - this.maxInventoryPerMarket;
       }
 
-      // 4. Unrealized loss: if avg cost > current price by >3%, unwind half
-      if (!exitReason && netYes > 0) {
-        const avgCost = inv.totalCost / Math.max(netYes, 1);
-        if (avgCost > 0 && yesPrice < avgCost * 0.97) {
-          exitReason = 'ADVERSE_MOVE';
-          exitSize = Math.max(1, Math.floor(netYes / 2));
-        }
-      }
+      // 4. (OWNER EXIT LAW 2026-11-14: the old ADVERSE_MOVE stop-loss
+      //    unwind is GONE — no PnL-based stops on inventory.)
 
       if (exitReason && exitSize > 0) {
         logger.info(
@@ -255,6 +246,12 @@ export class SpreadStrategy extends BaseStrategy {
         inv.totalCost -= (inv.totalCost / Math.max(netYes, 1)) * exitSize;
       }
     }
+  }
+
+  /** Resolution cleanup: the engine redeemed this market — drop inventory
+   *  tracking. Shares were redeemed by the settlement sweep at $1/$0. */
+  override onMarketResolved(marketId: string): void {
+    this.inventory.delete(marketId);
   }
 
   /* ━━━━━━ Helpers ━━━━━━ */

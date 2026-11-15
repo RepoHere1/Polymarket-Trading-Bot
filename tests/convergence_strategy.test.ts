@@ -72,9 +72,6 @@ const baseConfig: Partial<ConvergenceConfig> = {
   max_total_open_positions: 10,
   ttl_seconds: 120,
   allow_take_on_momentum: false,
-  take_profit_bps: 200,
-  stop_loss_bps: 150,
-  time_exit_hours: 48,
   max_daily_loss_pct: 0.03,
   max_weekly_drawdown_pct: 0.08,
   max_market_mle_pct: 0.10,
@@ -414,8 +411,7 @@ describe('FilteredHighProbConvergence — Risk Integration', () => {
     expect(signals.length).toBe(0);
   });
 
-  it('respects daily loss guard', () => {
-    // max_daily_loss_pct = 3%, capital = 2000 → $60 loss
+  it('OWNER EXIT LAW: adverse moves never realise losses via managePositions', () => {
     const strategy = createStrategy({ max_daily_loss_pct: 0.03 });
     const market = mkMarket();
     strategy.onMarketUpdate(market);
@@ -423,21 +419,22 @@ describe('FilteredHighProbConvergence — Risk Integration', () => {
       strategy.onMarketUpdate(mkMarket({ timestamp: Date.now() - (5 - i) * 60_000 }));
     }
 
-    // Simulate loss by entering and having market drop (trigger managePositions)
+    // Enter, then crash the market far past the old stop-loss level.
     const signals = strategy.generateSignals();
     if (signals.length > 0) {
       const orders = strategy.sizePositions(signals);
-      strategy.submitOrders(orders);
-      // Drop market price enough to trigger stop loss → realise loss
+      for (const o of orders) strategy.notifyFill(o);
       strategy.onMarketUpdate(mkMarket({
         midPrice: 0.50,
         bid: 0.49,
         ask: 0.51,
       }));
       strategy.managePositions();
-      // After realised loss, daily PnL should be negative
-      const stats = strategy.getDrawdownStats();
-      expect(stats.dailyPnl).toBeLessThanOrEqual(0);
+
+      // NO stop-loss exists any more: nothing exits, nothing books PnL.
+      // Realisation happens only at resolution (engine settlement sweep).
+      expect(strategy.drainExitOrders()).toEqual([]);
+      expect(strategy.getDrawdownStats().dailyPnl).toBe(0);
     }
   });
 
@@ -625,38 +622,32 @@ describe('FilteredHighProbConvergence — NO-outcome pricing', () => {
     });
   }
 
-  it('stop-losses a NO position when YES rallies (NO price collapses)', () => {
+  it('RIDES: no stop-loss on a NO position when YES rallies (OWNER EXIT LAW)', () => {
     const strategy = createStrategy();
-    // Entered NO at 0.25 when YES mid was 0.75
-    openPosition(strategy, mkMarket({ marketId: 'mkt-no' }), 'NO', 0.25, 100);
+    openPosition(strategy, mkMarket({ marketId: 'mkt-no1' }), 'NO', 0.75, 10);
 
-    // YES rallies to 0.91 → NO is now 0.09 → −6400 bps, far past the −150 stop.
-    // Old YES-mid math saw (0.91 − 0.25)/0.25 = +264% → booked +$66 "profit".
+    // YES rallies to 0.91 → NO collapses to 0.09 (deep past the old -150 bps
+    // stop). The law says RIDE: no exit is queued, the position stays open
+    // until the market resolves and the engine's settlement sweep redeems.
     strategy.onMarketUpdate(mkMarket({
-      marketId: 'mkt-no',
+      marketId: 'mkt-no1',
       midPrice: 0.91, bid: 0.90, ask: 0.92,
       outcomePrices: [0.91, 0.09],
     }));
     strategy.managePositions();
 
-    // Position closed…
-    expect(strategy.getManagedPositions().length).toBe(0);
-    // …at a realised LOSS: (0.09 − 0.25) × 100 = −$16
-    expect(strategy.getDrawdownStats().dailyPnl).toBeCloseTo(-16, 1);
-    // Exit SELL priced on the NO book (≈0.09), not the YES mid (0.91)
-    const exits = strategy.drainExitOrders();
-    expect(exits.length).toBe(1);
-    expect(exits[0].outcome).toBe('NO');
-    expect(exits[0].price).toBeCloseTo(0.09, 2);
+    expect(strategy.drainExitOrders()).toEqual([]);
+    expect(strategy.getManagedPositions().length).toBe(1);
+    expect(strategy.getDrawdownStats().dailyPnl).toBe(0);
   });
 
-  it('takes profit on a NO position when YES sinks (NO price rises)', () => {
+  it('RIDES: no take-profit on a NO position when NO rises (OWNER EXIT LAW)', () => {
     const strategy = createStrategy();
-    // size 2 so partial-exit branches (size > 2) are skipped → full HARD_TP close
     openPosition(strategy, mkMarket({ marketId: 'mkt-no2' }), 'NO', 0.25, 2);
 
-    // YES sinks to 0.60 → NO is now 0.40 → +6000 bps ≥ 3×TP(600) → HARD_TP.
-    // Old YES-mid math saw (0.60 − 0.25)/0.25 = +140% and priced the exit at 0.60.
+    // YES sinks to 0.60 → NO 0.40 → +6000 bps (deep past every old TP rung:
+    // partial, trailing, hard). The law says RIDE — winners are realised at
+    // resolution ($1.00 redemption), never sold early.
     strategy.onMarketUpdate(mkMarket({
       marketId: 'mkt-no2',
       midPrice: 0.60, bid: 0.59, ask: 0.61,
@@ -664,21 +655,17 @@ describe('FilteredHighProbConvergence — NO-outcome pricing', () => {
     }));
     strategy.managePositions();
 
-    expect(strategy.getManagedPositions().length).toBe(0);
-    // Realised PROFIT: (0.40 − 0.25) × 2 = +$0.30
-    expect(strategy.getDrawdownStats().dailyPnl).toBeCloseTo(0.30, 2);
-    const exits = strategy.drainExitOrders();
-    expect(exits.length).toBe(1);
-    expect(exits[0].price).toBeCloseTo(0.40, 2);
+    expect(strategy.getManagedPositions().length).toBe(1);
+    expect(strategy.getDrawdownStats().dailyPnl).toBe(0);
+    expect(strategy.drainExitOrders()).toEqual([]);
   });
 
-  it('does NOT stop-loss a NO position when NO is gaining (YES sinking)', () => {
+  it('RIDES: NO position in profit is never sold early (OWNER EXIT LAW)', () => {
     const strategy = createStrategy();
     openPosition(strategy, mkMarket({ marketId: 'mkt-no3' }), 'NO', 0.75, 2);
 
     // YES mid crashes 0.25 → 0.05 → NO jumps to 0.95 (position +2667 bps).
-    // Old YES-mid math computed (0.05 − 0.75)/0.75 = −9333 bps → STOP_LOSS
-    // while the position was massively in profit.
+    // No TP family exists any more — the whole payoff rides to $1.00.
     strategy.onMarketUpdate(mkMarket({
       marketId: 'mkt-no3',
       midPrice: 0.05, bid: 0.04, ask: 0.06,
@@ -686,18 +673,16 @@ describe('FilteredHighProbConvergence — NO-outcome pricing', () => {
     }));
     strategy.managePositions();
 
-    // Exit happened for the right reason (TP family), booked as a profit:
-    expect(strategy.getDrawdownStats().dailyPnl).toBeCloseTo((0.95 - 0.75) * 2, 2);
-    expect(strategy.getManagedPositions().length).toBe(0);
-    const exits = strategy.drainExitOrders();
-    expect(exits[0].price).toBeCloseTo(0.95, 2);
+    expect(strategy.getManagedPositions().length).toBe(1);
+    expect(strategy.getDrawdownStats().dailyPnl).toBe(0);
+    expect(strategy.drainExitOrders()).toEqual([]);
   });
 
-  it('partial-exits a NO position at the NO price, not the YES mid', () => {
+  it('RIDES: no partial exits — full size holds to resolution (OWNER EXIT LAW)', () => {
     const strategy = createStrategy();
     openPosition(strategy, mkMarket({ marketId: 'mkt-no4' }), 'NO', 0.25, 99);
 
-    // YES drifts to 0.70 → NO 0.30 → +2000 bps ≥ PARTIAL_1 (100)
+    // YES drifts to 0.70 → NO 0.30 → +2000 bps (old PARTIAL_1 zone).
     strategy.onMarketUpdate(mkMarket({
       marketId: 'mkt-no4',
       midPrice: 0.70, bid: 0.69, ask: 0.71,
@@ -706,17 +691,10 @@ describe('FilteredHighProbConvergence — NO-outcome pricing', () => {
     strategy.managePositions();
 
     const positions = strategy.getManagedPositions();
-    expect(positions.length).toBe(1);        // still open, size reduced
-    expect(positions[0].size).toBe(66);      // 99 − floor(99/3) = 66
-    // Partial PnL on the NO book: (0.30 − 0.25) × 33 = +$1.65
-    // (old YES-mid math booked (0.70 − 0.25) × 33 = +$14.85)
-    expect(strategy.getDrawdownStats().dailyPnl).toBeCloseTo(1.65, 2);
-    const exits = strategy.drainExitOrders();
-    expect(exits.length).toBe(1);
-    expect(exits[0].side).toBe('SELL');
-    expect(exits[0].outcome).toBe('NO');
-    expect(exits[0].size).toBe(33);
-    expect(exits[0].price).toBeCloseTo(0.30, 2);
+    expect(positions.length).toBe(1);
+    expect(positions[0].size).toBe(99);   // untouched — no partial sell
+    expect(strategy.getDrawdownStats().dailyPnl).toBe(0);
+    expect(strategy.drainExitOrders()).toEqual([]);
   });
 
   it('sizes a NO entry at the NO book, not the YES book', () => {

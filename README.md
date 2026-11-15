@@ -52,7 +52,7 @@ The platform includes an enterprise-level **whale tracking engine** that auto-di
 |---|----------|------|-------------|------|
 | 1 | **Cross-Market Arbitrage** | Arbitrage | Exploits price differences between correlated Polymarket markets | 3%+ minimum edge |
 | 2 | **Mispricing Arbitrage** | Arbitrage | Detects when outcome probabilities don't sum to 100% | 2%+ dislocation |
-| 3 | **Filtered High-Prob Convergence** | Convergence | 7-filter pipeline targeting 65-96% probability outcomes | 200 bps take profit |
+| 3 | **Filtered High-Prob Convergence** | Convergence | 7-filter pipeline targeting 65-96% probability outcomes | rides to resolution |
 | 4 | **Market Making (Spread)** | Market Making | Provides liquidity by quoting both sides of the book | 40 bps spread capture |
 | 5 | **Momentum** | Trend Following | Rides short-term price trends with 15-min lookback | Trend continuation |
 | 6 | **AI Forecast** | Research/AI | ML-driven predictions with web research pipeline | Data-driven alpha |
@@ -211,7 +211,7 @@ The flagship strategy. A rule-based, no-AI approach that targets markets where t
 
 **Sizing:** `position = capital × 0.5% × setup_score` where setup_score is a composite of spread tightness (30%), depth (25%), order flow (25%), and time-to-resolution (20%).
 
-**Example:** Market "Will inflation drop below 3%?" — probability at 78%, spread at 120 bps, $50K liquidity, resolves in 9 days, strong buy flow. Setup score = 0.82. On $10K capital: position = $10,000 × 0.005 × 0.82 = **$41 entry**, targeting **200 bps ($0.82) profit**.
+**Example:** Market "Will inflation drop below 3%?" — probability at 78%, spread at 120 bps, $50K liquidity, resolves in 9 days, strong buy flow. Setup score = 0.82. On $10K capital: position = $10,000 × 0.005 × 0.82 = **$41 entry**, held to resolution (redeemed at $1.00 — owner exit law: no TP/SL/time exits).
 
 ### 4. Market Making (Spread Strategy)
 
@@ -573,7 +573,7 @@ docker run -p 3000:3000 -e ENABLE_LIVE_TRADING=true polymarket-bot
 |----------|--------------|-----------------|-------------|----------------------|
 | Cross-Market Arb | 3-5% per trade | 70%+ | 2:1 | Correlated markets with price divergence |
 | Mispricing Arb | 2-4% per trade | 75%+ | 3:1 | Markets with probability sum ≠ 100% |
-| Convergence | 2% (200 bps) | 60-70% | 1.3:1 | High-prob markets near resolution |
+| Convergence | Resolution payoff | 60-70% | varies | High-prob markets near resolution |
 | Market Making | 0.4% per round-trip | 55%+ | 1:1 | Stable, liquid markets |
 | Momentum | 5-15% on trends | 45-55% | 2:1 | Trending markets with volume |
 | AI Forecast | Variable | Variable | Variable | Data-rich markets |

@@ -30,9 +30,9 @@ const DEFAULTS: ConvergenceConfig = {
   max_total_open_positions: 10,
   ttl_seconds: 120,
   allow_take_on_momentum: false,
-  take_profit_bps: 200,
-  stop_loss_bps: 150,
-  time_exit_hours: 48,
+  /* OWNER EXIT LAW 2026-11-14: no take-profit / stop-loss / time-exit keys
+     exist any more � positions ride to resolution. Legacy yaml keys are
+     ignored by the loader. */
   max_daily_loss_pct: 0.03,
   max_weekly_drawdown_pct: 0.08,
   max_market_mle_pct: 0.05,
@@ -67,16 +67,9 @@ interface ManagedPosition {
   marketId: string;
   outcome: 'YES' | 'NO';
   entryPrice: number;
-  entryTime: number;
   size: number;
   costBasis: number;
-  /** Trailing stop: highest favourable bps seen since entry */
-  peakBps: number;
-  /** How many partial exits have fired on this position */
-  partialExitsTaken: number;
-  /** Original entry size before any partial exits */
-  originalSize: number;
-  /** Setup score at time of entry – used for dynamic exit thresholds */
+  /** Setup score at time of entry (diagnostics) */
   setupScore: number;
 }
 
@@ -297,12 +290,8 @@ export class FilteredHighProbConvergenceStrategy extends BaseStrategy {
       marketId: order.marketId,
       outcome: order.outcome,
       entryPrice: order.price,
-      entryTime: Date.now(),
       size: order.size,
       costBasis: order.price * order.size,
-      peakBps: 0,
-      partialExitsTaken: 0,
-      originalSize: order.size,
       setupScore: score.value,
     });
 
@@ -333,176 +322,41 @@ export class FilteredHighProbConvergenceStrategy extends BaseStrategy {
   /* ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
      5. POSITION MANAGEMENT — trailing TP / partial exits / SL / TIME
      ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ */
+  /* --------------------------------------------------------------------
+     5. POSITION MANAGEMENT (OWNER EXIT LAW 2026-11-14)
+     NO partial exits, NO trailing TP, NO hard TP, NO stop-loss, NO
+     time exit, NO near-resolution or adverse-momentum dumps. The
+     strategy's thesis IS convergence to resolution: buy 69-90%
+     favorites and ride them until the market resolves, where the
+     engine's settlement sweep redeems the winner at $1.00. This
+     method now only maintains the daily/weekly entry-risk counters
+     (strategy-realized PnL no longer updates them - exits are gone -
+     but the calendar reset keeps them from going stale). */
   override managePositions(): void {
     this.resetDrawdownCounters();
-    const now = Date.now();
-    const toClose: ManagedPosition[] = [];
-    const partialSells: { pos: ManagedPosition; sellShares: number; reason: string }[] = [];
+  }
 
+  /** Resolution cleanup: the engine redeemed this market - drop our
+   *  tracking and rebuild cluster-exposure budgets from the survivors
+   *  (the market may have left the cache, so we recompute from truth). */
+  override onMarketResolved(marketId: string): void {
+    const before = this.managedPositions.length;
+    this.managedPositions = this.managedPositions.filter(
+      (p) => p.marketId !== marketId,
+    );
+    if (this.managedPositions.length === before) return;
+    this.rebuildClusterExposure();
+  }
+
+  /** Recompute per-cluster USD exposure from live position truth. */
+  private rebuildClusterExposure(): void {
+    const next = new Map<string, number>();
     for (const pos of this.managedPositions) {
-      const market = this.markets.get(pos.marketId);
-      if (!market) continue;
-
-      /* Price THIS position's outcome — market.midPrice is the YES book; NO = 1 − YES mid */
-      const currentPrice = this.priceOfOutcome(market, pos.outcome);
-      const entryBps = ((currentPrice - pos.entryPrice) / pos.entryPrice) * 10_000;
-      const hoursHeld = (now - pos.entryTime) / 3_600_000;
-
-      /* ── Update trailing peak ── */
-      if (entryBps > pos.peakBps) {
-        pos.peakBps = entryBps;
-      }
-
-      let exitReason: string | undefined;
-
-      /* ── Partial Exit 1: take 1/3 at +100 bps ── */
-      if (pos.partialExitsTaken === 0 && entryBps >= this.PARTIAL_EXIT_1_BPS && pos.size > 2) {
-        const sellShares = Math.max(1, Math.floor(pos.originalSize / 3));
-        partialSells.push({ pos, sellShares, reason: `PARTIAL_1 (+${entryBps.toFixed(0)} bps)` });
-        pos.partialExitsTaken = 1;
-        continue; // don't evaluate further exits this tick
-      }
-
-      /* ── Partial Exit 2: take another 1/3 at +160 bps ── */
-      if (pos.partialExitsTaken === 1 && entryBps >= this.PARTIAL_EXIT_2_BPS && pos.size > 1) {
-        const sellShares = Math.max(1, Math.floor(pos.originalSize / 3));
-        partialSells.push({ pos, sellShares, reason: `PARTIAL_2 (+${entryBps.toFixed(0)} bps)` });
-        pos.partialExitsTaken = 2;
-        continue;
-      }
-
-      /* ── Trailing Take Profit: once past TP level, trail from peak ── */
-      if (pos.peakBps >= this.cfg.take_profit_bps) {
-        const pullback = pos.peakBps - entryBps;
-        if (pullback >= this.TRAILING_STOP_PULLBACK_BPS) {
-          exitReason = `TRAILING_TP (peak +${pos.peakBps.toFixed(0)} bps, pullback -${pullback.toFixed(0)} bps)`;
-        }
-      }
-
-      /* ── Hard Take Profit: exit remaining at 3× TP (prevent round-tripping) ── */
-      if (!exitReason && entryBps >= this.cfg.take_profit_bps * 3) {
-        exitReason = `HARD_TP (+${entryBps.toFixed(0)} bps)`;
-      }
-
-      /* ── Stop Loss ── */
-      if (!exitReason && entryBps <= -this.cfg.stop_loss_bps) {
-        exitReason = `STOP_LOSS (${entryBps.toFixed(0)} bps)`;
-      }
-
-      /* ── Dynamic Time Exit: adjusted by setup quality ── */
-      if (!exitReason) {
-        const timeMultiplier = 0.5 + pos.setupScore; // 0.55 – 1.5×
-        const dynamicTimeHours = this.cfg.time_exit_hours * timeMultiplier;
-        if (hoursHeld >= dynamicTimeHours) {
-          exitReason = `TIME_EXIT (${hoursHeld.toFixed(1)}h / max ${dynamicTimeHours.toFixed(1)}h)`;
-        }
-      }
-
-      /* ── Spread widening near resolution ── */
-      if (!exitReason && market.endDate) {
-        const daysLeft = (new Date(market.endDate).getTime() - now) / 86_400_000;
-        const spreadBps = (market.spread / Math.max(0.001, currentPrice)) * 10_000;
-        if (daysLeft < 1 && spreadBps > this.cfg.max_spread_bps * 2) {
-          exitReason = `NEAR_RESOLUTION_SPREAD_WIDEN (${daysLeft.toFixed(1)}d left, ${spreadBps.toFixed(0)} bps spread)`;
-        }
-      }
-
-      /* ── Adverse momentum exit: price reversing strongly against us ──
-         priceCache tracks the YES token — for a NO position the adverse
-         direction is inverted (YES rallying = NO collapsing). */
-      if (!exitReason && entryBps < 0) {
-        const clobId = market.clobTokenIds[0];
-        if (clobId) {
-          const hist = this.priceCache.get(clobId) ?? [];
-          if (hist.length >= 10) {
-            const recent5 = hist.slice(-5);
-            const yesMomentum = (recent5[recent5.length - 1].price - recent5[0].price) / Math.max(0.001, recent5[0].price);
-            const moveVsPosition = pos.outcome === 'YES' ? yesMomentum : -yesMomentum;
-            if (moveVsPosition < -0.02 && entryBps < -50) {
-              exitReason = `ADVERSE_MOMENTUM (bps=${entryBps.toFixed(0)}, move=${(moveVsPosition * 100).toFixed(1)}%)`;
-            }
-          }
-        }
-      }
-
-      if (exitReason) {
-        toClose.push(pos);
-        const pnl = (currentPrice - pos.entryPrice) * pos.size;
-        this.dailyPnl += pnl;
-        this.weeklyPnl += pnl;
-
-        /* Queue a SELL order so the wallet records the realized PnL */
-        this.pendingExits.push({
-          walletId: this.context?.wallet.walletId ?? 'unknown',
-          marketId: pos.marketId,
-          outcome: pos.outcome,
-          side: 'SELL',
-          price: currentPrice,
-          size: pos.size,
-          strategy: this.name,
-        });
-
-        /* Update cluster exposure */
-        const clusterId = market.eventId ?? market.seriesSlug ?? pos.marketId;
-        const prev = this.clusterExposure.get(clusterId) ?? 0;
-        this.clusterExposure.set(clusterId, Math.max(0, prev - pos.costBasis));
-
-        logger.info(
-          {
-            strategy: this.name,
-            marketId: pos.marketId,
-            outcome: pos.outcome,
-            reason: exitReason,
-            pnl: pnl.toFixed(4),
-            hoursHeld: hoursHeld.toFixed(1),
-            peakBps: pos.peakBps.toFixed(0),
-          },
-          `CONVERGENCE exit: ${pos.outcome} market=${pos.marketId} reason=${exitReason} pnl=$${pnl.toFixed(4)}`,
-        );
-      }
+      const m = this.markets.get(pos.marketId);
+      const clusterId = m?.eventId ?? m?.seriesSlug ?? pos.marketId;
+      next.set(clusterId, (next.get(clusterId) ?? 0) + pos.costBasis);
     }
-
-    /* Execute partial exits (reduce size but keep position open) */
-    for (const { pos, sellShares, reason } of partialSells) {
-      const actualSell = Math.min(sellShares, pos.size - 1);
-      if (actualSell < 1) continue;
-      const market = this.markets.get(pos.marketId);
-      const sellPrice = market ? this.priceOfOutcome(market, pos.outcome) : pos.entryPrice;
-      const pnl = (sellPrice - pos.entryPrice) * actualSell;
-      pos.size -= actualSell;
-      pos.costBasis = pos.entryPrice * pos.size;
-      this.dailyPnl += pnl;
-      this.weeklyPnl += pnl;
-
-      /* Queue a partial SELL order through the wallet */
-      this.pendingExits.push({
-        walletId: this.context?.wallet.walletId ?? 'unknown',
-        marketId: pos.marketId,
-        outcome: pos.outcome,
-        side: 'SELL',
-        price: sellPrice,
-        size: actualSell,
-        strategy: this.name,
-      });
-
-      logger.info(
-        {
-          strategy: this.name,
-          marketId: pos.marketId,
-          reason,
-          sharesSold: actualSell,
-          remainingSize: pos.size,
-          pnl: pnl.toFixed(4),
-        },
-        `CONVERGENCE partial exit: ${reason} sold ${actualSell} shares, ${pos.size} remaining`,
-      );
-    }
-
-    /* Remove fully closed positions */
-    for (const closed of toClose) {
-      const idx = this.managedPositions.indexOf(closed);
-      if (idx >= 0) this.managedPositions.splice(idx, 1);
-    }
+    this.clusterExposure = next;
   }
 
   /* ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━

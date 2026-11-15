@@ -22,11 +22,12 @@ import { Signal, MarketData, OrderRequest } from '../../types';
    • RANGING: low momentum, price oscillates around mean
    • VOLATILE: high realized vol, widen thresholds
 
-   Risk management:
-   • Managed positions with trailing stop, time exit, drawdown stop
-   • Partial profit taking at milestones
-   • Half-Kelly sizing capped at 3% of capital
-   • Factor agreement gate: minimum 3 of 6 factors must agree
+    Risk management (OWNER EXIT LAW 2026-11-14):
+    * NO take-profit, NO stop-loss, NO trailing stop, NO time exit
+    * Only signal exit: the market regime flipped while flat - winners
+      ride to resolution ($1.00 / $0.00 redemption)
+    * Half-Kelly sizing capped at 3% of capital
+    * Factor agreement gate: minimum 3 of 6 factors must agree
    ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ */
 
 const MIN_VOLUME = 1_500;
@@ -52,12 +53,7 @@ interface ManagedPosition {
   side: 'BUY' | 'SELL';
   entryPrice: number;
   size: number;
-  originalSize: number;
-  entryTime: number;
-  peakBps: number;
   regime: Regime;
-  factorCount: number;
-  partialTaken: boolean;
 }
 
 export class AiForecastStrategy extends BaseStrategy {
@@ -428,12 +424,7 @@ export class AiForecastStrategy extends BaseStrategy {
       side: order.side,
       entryPrice: order.price,
       size: order.size,
-      originalSize: order.size,
-      entryTime: Date.now(),
-      peakBps: 0,
       regime,
-      factorCount: 0,
-      partialTaken: false,
     });
   }
 
@@ -442,7 +433,12 @@ export class AiForecastStrategy extends BaseStrategy {
     return;
   }
 
-  /* ── Manage positions ───────────────────────────────────────── */
+  /* -- Manage positions (OWNER EXIT LAW 2026-11-14) ------------------
+     NO take-profit, NO stop-loss, NO trailing stop, NO time exit.
+     The ensemble's premise is the entry REGIME; when the regime flips
+     while the position is roughly flat we take the signal exit (priced
+     to cross the book). Everything else - winners included - rides to
+     resolution, where the engine's settlement sweep redeems. */
   override managePositions(): void {
     const toRemove: number[] = [];
 
@@ -459,64 +455,31 @@ export class AiForecastStrategy extends BaseStrategy {
         ? (currentPrice - pos.entryPrice) * 10_000
         : (pos.entryPrice - currentPrice) * 10_000;
 
-      pos.peakBps = Math.max(pos.peakBps, edgeBps);
-      const holdingMin = (Date.now() - pos.entryTime) / 60_000;
-
+      // -- The ONLY exit: regime flipped AND position not meaningfully in
+      //    profit (winners ride). Never a price-level or time trigger. --
       let exitReason: string | undefined;
-
-      // ── Partial profit: take 50% at +100 bps ──────────────
-      if (!pos.partialTaken && edgeBps >= 100) {
-        const partialSize = Math.floor(pos.originalSize * 0.5);
-        pos.size = pos.size - partialSize;
-        pos.partialTaken = true;
-
-        /* Queue partial SELL through the wallet */
-        this.pendingExits.push({
-          walletId: this.context?.wallet.walletId ?? 'unknown',
-          marketId: pos.marketId,
-          outcome: pos.outcome,
-          side: pos.side === 'BUY' ? 'SELL' : 'BUY',
-          price: currentPrice,
-          size: partialSize,
-          strategy: this.name,
-        });
-        continue;
-      }
-
-      // ── Trailing stop: activates at +60 bps, trails 40 bps ─
-      if (pos.peakBps > 60 && edgeBps < pos.peakBps - 40) {
-        exitReason = 'TRAILING_STOP';
-      }
-
-      // ── Take profit: +150 bps ─────────────────────────────
-      if (!exitReason && edgeBps >= 150) { exitReason = 'TAKE_PROFIT'; }
-
-      // ── Stop-loss: -120 bps (wider in volatile regime) ─────
-      const stopBps = pos.regime === 'volatile' ? -150 : -120;
-      if (!exitReason && edgeBps <= stopBps) { exitReason = 'STOP_LOSS'; }
-
-      // ── Time exit: regime-dependent ────────────────────────
-      const maxHoldMin = pos.regime === 'trending' ? 60 : pos.regime === 'ranging' ? 30 : 20;
-      if (!exitReason && holdingMin > maxHoldMin) { exitReason = 'TIME_EXIT'; }
-
-      // ── Regime change exit: if regime flipped, tighten stops ─
-      if (!exitReason) {
-        const prices = this.priceHistory.get(pos.marketId) ?? [];
-        const currentRegime = this.detectRegime(prices);
-        if (currentRegime !== pos.regime && edgeBps < 20) {
-          exitReason = 'REGIME_CHANGE';
-        }
+      const prices = this.priceHistory.get(pos.marketId) ?? [];
+      const currentRegime = this.detectRegime(prices);
+      if (currentRegime !== pos.regime && edgeBps < 20) {
+        exitReason = 'REGIME_CHANGE (' + pos.regime + ' -> ' + currentRegime + ')';
       }
 
       if (exitReason) {
-        toRemove.push(i);
+        // Honest taker exit - cross the real book, never a mark price.
+        // No crossing price on the book -> no honest exit -> hold and retry.
         const exitSide: 'BUY' | 'SELL' = pos.side === 'BUY' ? 'SELL' : 'BUY';
+        const bid = pos.outcome === 'YES' ? market.bid : 1 - market.ask;
+        const ask = pos.outcome === 'YES' ? market.ask : 1 - market.bid;
+        const exitPrice = exitSide === 'SELL' ? bid : ask;
+        if (!(exitPrice > 0)) continue;
+
+        toRemove.push(i);
         this.pendingExits.push({
           walletId: this.context?.wallet.walletId ?? 'unknown',
           marketId: pos.marketId,
           outcome: pos.outcome,
           side: exitSide,
-          price: currentPrice,
+          price: Number(exitPrice.toFixed(4)),
           size: pos.size,
           strategy: this.name,
         });
@@ -526,6 +489,11 @@ export class AiForecastStrategy extends BaseStrategy {
     for (let i = toRemove.length - 1; i >= 0; i--) {
       this.positions.splice(toRemove[i], 1);
     }
+  }
+
+  /** Resolution cleanup: the engine redeemed this market - drop tracking. */
+  override onMarketResolved(marketId: string): void {
+    this.positions = this.positions.filter((p) => p.marketId !== marketId);
   }
 
   /* ── Helpers ────────────────────────────────────────────────── */

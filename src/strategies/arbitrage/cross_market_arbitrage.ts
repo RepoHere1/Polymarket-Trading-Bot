@@ -20,7 +20,7 @@ import { Signal, MarketData, OrderRequest } from '../../types';
    • Staleness guard – skips markets not updated in last 60 s
    • Confidence scoring based on depth, volume, and edge magnitude
    • Kelly-inspired position sizing with half-Kelly fraction
-   • Managed positions with time-based exit and adverse-move stop
+    � Managed positions � exit ONLY when the arb closes (ARB_CLOSED); otherwise rides to resolution (OWNER EXIT LAW 2026-11-14)
    ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ */
 
 /* ── Constants ────────────────────────────────────────────────── */
@@ -39,9 +39,7 @@ interface ArbPosition {
   side: 'BUY' | 'SELL';
   entryPrice: number;
   size: number;
-  entryTime: number;
   arbType: 'binary' | 'event_cluster';
-  peakEdgeBps: number;
 }
 
 export class CrossMarketArbitrageStrategy extends BaseStrategy {
@@ -247,9 +245,7 @@ export class CrossMarketArbitrageStrategy extends BaseStrategy {
       side: order.side,
       entryPrice: order.price,
       size: order.size,
-      entryTime: Date.now(),
       arbType: 'binary',
-      peakEdgeBps: 0,
     });
   }
 
@@ -258,7 +254,13 @@ export class CrossMarketArbitrageStrategy extends BaseStrategy {
     return;
   }
 
-  /* ── Manage positions: time exit, adverse move stop ─────────── */
+  /* -- Manage positions (OWNER EXIT LAW 2026-11-14) ------------------
+     NO time exit, NO take-profit, NO stop-loss, NO trailing stop.
+     The ONLY exit is ARB_CLOSED: the arbitrage closed (YES+NO sum
+     returned to ~$1.00) - the position's whole reason to exist is
+     gone. Everything else rides to resolution; the engine's
+     settlement sweep redeems and calls onMarketResolved. Exit price
+     crosses the real book, never a mark. */
   override managePositions(): void {
     const toRemove: number[] = [];
 
@@ -267,73 +269,44 @@ export class CrossMarketArbitrageStrategy extends BaseStrategy {
       const market = this.markets.get(pos.marketId);
       if (!market) continue;
 
-      const currentPrice = pos.outcome === 'YES'
-        ? market.outcomePrices[0]
-        : market.outcomePrices[1];
-
-      // Calculate current edge in basis points
-      const currentEdgeBps = pos.side === 'BUY'
-        ? (currentPrice - pos.entryPrice) * 10_000
-        : (pos.entryPrice - currentPrice) * 10_000;
-
-      // Track peak edge
-      pos.peakEdgeBps = Math.max(pos.peakEdgeBps, currentEdgeBps);
-
-      const holdingMs = Date.now() - pos.entryTime;
-      const holdingMinutes = holdingMs / 60_000;
-
-      // ── Exit conditions ───────────────────────────────────
+      // The ONLY exit: arb closed (signal exit, not a stop)
       let exitReason: string | undefined;
-
-      // 1. Time exit: arbs should close quickly (within 20 min)
-      if (holdingMinutes > 20) {
-        exitReason = 'TIME_EXIT';
-      }
-
-      // 2. Take profit: edge has been captured (>= 100 bps)
-      if (!exitReason && currentEdgeBps > 100) {
-        exitReason = 'TAKE_PROFIT';
-      }
-
-      // 3. Stop loss: adverse move > 120 bps
-      if (!exitReason && currentEdgeBps < -120) {
-        exitReason = 'STOP_LOSS';
-      }
-
-      // 4. Trailing stop: if we were up > 60 bps and dropped > 25 bps from peak
-      if (!exitReason && pos.peakEdgeBps > 60 && currentEdgeBps < pos.peakEdgeBps - 25) {
-        exitReason = 'TRAILING_STOP';
-      }
-
-      // 5. Arb closed: YES+NO sum returned to ~1.0
-      if (!exitReason && market.outcomePrices.length >= 2) {
+      if (market.outcomePrices.length >= 2) {
         const total = market.outcomePrices[0] + market.outcomePrices[1];
         if (Math.abs(total - 1) < 0.003) {
           exitReason = 'ARB_CLOSED';
         }
       }
+      if (!exitReason) continue;
 
-      if (exitReason) {
-        toRemove.push(i);
+      // Honest taker exit - cross the real book, never a mark price.
+      const exitSide: 'BUY' | 'SELL' = pos.side === 'BUY' ? 'SELL' : 'BUY';
+      const bid = pos.outcome === 'YES' ? market.bid : 1 - market.ask;
+      const ask = pos.outcome === 'YES' ? market.ask : 1 - market.bid;
+      const exitPrice = exitSide === 'SELL' ? bid : ask;
+      if (!(exitPrice > 0)) continue; // no honest crossing price -> hold
 
-        /* Queue the reverse order so the wallet records the realized PnL */
-        const exitSide: 'BUY' | 'SELL' = pos.side === 'BUY' ? 'SELL' : 'BUY';
-        this.pendingExits.push({
-          walletId: this.context?.wallet.walletId ?? 'unknown',
-          marketId: pos.marketId,
-          outcome: pos.outcome,
-          side: exitSide,
-          price: currentPrice,
-          size: pos.size,
-          strategy: this.name,
-        });
-      }
+      toRemove.push(i);
+      this.pendingExits.push({
+        walletId: this.context?.wallet.walletId ?? 'unknown',
+        marketId: pos.marketId,
+        outcome: pos.outcome,
+        side: exitSide,
+        price: Number(exitPrice.toFixed(4)),
+        size: pos.size,
+        strategy: this.name,
+      });
     }
 
     // Remove closed positions in reverse order
     for (let i = toRemove.length - 1; i >= 0; i--) {
       this.positions.splice(toRemove[i], 1);
     }
+  }
+
+  /** Resolution cleanup: the engine redeemed this market - drop tracking. */
+  override onMarketResolved(marketId: string): void {
+    this.positions = this.positions.filter((p) => p.marketId !== marketId);
   }
 
   /* ── Helper: market quality filters ─────────────────────────── */

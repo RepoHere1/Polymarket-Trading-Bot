@@ -121,10 +121,8 @@ export interface ConvergenceConfig {
   /* ── Entry ── */
   ttl_seconds: number;
   allow_take_on_momentum: boolean;
-  /* ── Exit ── */
-  take_profit_bps: number;
-  stop_loss_bps: number;
-  time_exit_hours: number;
+  /* ── Exit — OWNER LAW 2026-11-14: NO TP/SL/time-exit keys. Positions
+     ride to resolution (engine settlement sweep redeems). ── */
   /* ── Risk ── */
   max_daily_loss_pct: number;
   max_weekly_drawdown_pct: number;

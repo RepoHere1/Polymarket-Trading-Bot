@@ -302,7 +302,7 @@ function getStrategyCatalog(): StrategyCatalogEntry[] {
         'Scans all active markets for related pairs (same event, different timeframes)',
         'Compares prices across correlated outcomes',
         'When mispricing exceeds threshold (default 2%), generates buy/sell signals on both legs',
-        'Profits when prices converge to their correct relationship',
+        'Exit ONLY when the arb closes (ARB_CLOSED, signal) — otherwise rides to resolution (owner exit law 2026-11-14)',
       ],
       parameters: {
         minSpread: '2% \u2014 minimum price divergence to trigger',
@@ -327,6 +327,7 @@ function getStrategyCatalog(): StrategyCatalogEntry[] {
       parameters: {
         mispricingThreshold: '1.5% deviation from $1.00',
         minLiquidity: '$50 order-book depth required',
+        exitPolicy: 'SPREAD_NORMAL signal exit only — no TP/SL/trailing/time; otherwise rides to resolution (owner law 2026-11-14)',
       },
       idealFor: 'Risk-averse traders seeking near-guaranteed returns',
     },
@@ -348,6 +349,7 @@ function getStrategyCatalog(): StrategyCatalogEntry[] {
         minEdge: '5% divergence between estimate and market price',
         confidenceThreshold: '0.6 minimum model confidence',
         researchInterval: '5 minutes',
+        exitPolicy: 'Regime-flip signal exit only (when flat) — no TP/SL/trailing/time; winners ride to resolution (owner law 2026-11-14)',
       },
       idealFor: 'Traders who want AI-driven alpha on event markets',
     },
@@ -363,7 +365,7 @@ function getStrategyCatalog(): StrategyCatalogEntry[] {
         'Places buy order below fair value (bid) and sell order above (ask)',
         'When both sides fill, captures the spread as profit',
         'Continuously adjusts quotes as the market moves',
-        'Includes inventory management to limit directional risk',
+        'Inventory management only (spread collapse / inventory caps) — no PnL stops; rides to resolution (owner exit law 2026-11-14)',
       ],
       parameters: {
         spreadWidth: '3% distance between bid and ask',
@@ -385,12 +387,12 @@ function getStrategyCatalog(): StrategyCatalogEntry[] {
         'Calculates momentum score from rate of change and volume',
         'Buy signal when momentum exceeds positive threshold',
         'Sell signal when momentum drops below negative threshold',
-        'Uses trailing stops to protect profits',
+        'Exit ONLY on trend reversal (signal) — otherwise rides to resolution (owner exit law 2026-11-14)',
       ],
       parameters: {
         lookbackPeriods: '1h, 4h, 24h',
         momentumThreshold: '3% move to trigger',
-        trailingStop: '5% reversal to exit',
+        exitPolicy: 'HOLD TO RESOLUTION — trend-reversal signal exit only, no TP/SL/trailing/time (owner law 2026-11-14)',
       },
       idealFor: 'Traders who want to ride big moves in event markets',
     },
@@ -519,7 +521,7 @@ function getStrategyCatalog(): StrategyCatalogEntry[] {
         'This strategy targets markets where the implied probability of the leading outcome is between 65\u201396% (configurable) and the market is likely to converge further toward resolution \u2014 or at least not mean-revert against us. ' +
         'Unlike naive approaches ("buy anything > 69%"), it applies strict liquidity, spread, time-horizon, anti-chasing, flow-confirmation, and correlation filters before ever placing an order. ' +
         'Entry uses passive limit orders near the best bid to avoid paying the spread. Position sizing is driven by a 0\u20131 Setup Score that rewards tight spreads, deep books, supportive order flow, and short time-to-resolution. ' +
-        'Three exit rules (take-profit, stop-loss, time-exit) ensure capital is not locked in stale positions. All decisions are explainable with market data and rules \u2014 no AI, no web research, no black boxes.',
+        'Positions are HELD to resolution — the engine settlement sweep redeems winners at $1.00 (owner exit law 2026-11-14: no take-profit, stop-loss, or time exits). All decisions are explainable with market data and rules \u2014 no AI, no web research, no black boxes.',
       howItWorks: [
         'Scans all active markets every tick (default 5 seconds)',
         'Applies 7 cascading filters: Liquidity \u2192 Probability Band \u2192 Spread \u2192 Time-to-Resolution \u2192 Anti-Chasing \u2192 Flow/Pressure \u2192 Cluster Exposure',
@@ -527,7 +529,7 @@ function getStrategyCatalog(): StrategyCatalogEntry[] {
         'Computes a Setup Score (0\u20131) from spread tightness, depth, order flow, and time horizon',
         'Sizes position: base_risk_pct \u00d7 capital \u00d7 setup_score, capped by per-market and MLE limits',
         'Places passive limit order near best bid (post-only style) with configurable TTL',
-        'Monitors open positions for take-profit (+200 bps), stop-loss (-150 bps), and time exit',
+        'Holds every position to market resolution — the engine settlement sweep redeems winners at $1.00 (owner exit law: NO TP/SL/time exits)',
         'Tracks daily/weekly PnL, cluster exposure, and rate limits per wallet',
       ],
       parameters: {
@@ -537,8 +539,7 @@ function getStrategyCatalog(): StrategyCatalogEntry[] {
         'spike_pct': '8% — reject markets with recent price spikes',
         'min_imbalance': '10% — minimum orderbook imbalance or net flow required',
         'base_risk_pct': '0.5% of capital per trade (before Setup Score scaling)',
-        'take_profit / stop_loss': '+200 / -150 bps from entry',
-        'time_exit_hours': '48h — close stale positions',
+        exitPolicy: 'HOLD TO RESOLUTION — no TP/SL/time exits (owner law 2026-11-14)',
       },
       idealFor: 'Conservative traders who want rule-based, explainable entries on high-probability markets without AI/research dependencies',
       filters: [

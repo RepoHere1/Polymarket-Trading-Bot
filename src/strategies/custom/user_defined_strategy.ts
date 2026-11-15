@@ -9,7 +9,7 @@ import { Signal, MarketData, OrderRequest } from '../../types';
    • Tunable parameters via config (or sensible defaults)
    • Built-in helpers: EMA, RSI, z-score, volume trend
    • Price history tracking
-   • Position management with TP / SL / trailing stop
+    • OWNER EXIT LAW 2026-11-14: NO TP/SL/trailing/time exits — positions ride to resolution
    • Example logic: simple EMA crossover + volume confirmation
 
    Users can modify generateSignals() to implement any custom logic
@@ -27,11 +27,6 @@ import { Signal, MarketData, OrderRequest } from '../../types';
      rsiOverbought: 70,       // RSI sell threshold
      rsiOversold: 30,         // RSI buy threshold
      maxPositions: 8,         // Max simultaneous positions
-     takeProfitBps: 120,      // Take profit in basis points
-     stopLossBps: 100,        // Stop loss in basis points
-     trailingActivation: 60,  // Activate trailing stop at this bps gain
-     trailingDistance: 35,    // Trail this many bps behind peak
-     maxHoldMinutes: 45,      // Max holding time
      positionSizePct: 0.02,   // % of capital per position
    }
    ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ */
@@ -48,11 +43,6 @@ interface UserParams {
   rsiOverbought: number;
   rsiOversold: number;
   maxPositions: number;
-  takeProfitBps: number;
-  stopLossBps: number;
-  trailingActivation: number;
-  trailingDistance: number;
-  maxHoldMinutes: number;
   positionSizePct: number;
 }
 
@@ -67,11 +57,6 @@ const DEFAULTS: UserParams = {
   rsiOverbought: 70,
   rsiOversold: 30,
   maxPositions: 8,
-  takeProfitBps: 120,
-  stopLossBps: 100,
-  trailingActivation: 60,
-  trailingDistance: 35,
-  maxHoldMinutes: 45,
   positionSizePct: 0.02,
 };
 
@@ -81,8 +66,6 @@ interface UserPosition {
   side: 'BUY' | 'SELL';
   entryPrice: number;
   size: number;
-  entryTime: number;
-  peakBps: number;
 }
 
 export class UserDefinedStrategy extends BaseStrategy {
@@ -249,8 +232,6 @@ export class UserDefinedStrategy extends BaseStrategy {
       side: order.side,
       entryPrice: order.price,
       size: order.size,
-      entryTime: Date.now(),
-      peakBps: 0,
     });
   }
 
@@ -259,65 +240,13 @@ export class UserDefinedStrategy extends BaseStrategy {
     return;
   }
 
-  /* ── Manage positions ───────────────────────────────────────── */
-  override managePositions(): void {
-    const { params } = this;
-    const toRemove: number[] = [];
-
-    for (let i = 0; i < this.positions.length; i++) {
-      const pos = this.positions[i];
-      const market = this.markets.get(pos.marketId);
-      if (!market) continue;
-
-      const currentPrice = pos.outcome === 'YES'
-        ? market.outcomePrices[0]
-        : market.outcomePrices[1];
-
-      const edgeBps = pos.side === 'BUY'
-        ? (currentPrice - pos.entryPrice) * 10_000
-        : (pos.entryPrice - currentPrice) * 10_000;
-
-      pos.peakBps = Math.max(pos.peakBps, edgeBps);
-      const holdingMin = (Date.now() - pos.entryTime) / 60_000;
-
-      let exitReason: string | undefined;
-
-      // Take profit
-      if (edgeBps >= params.takeProfitBps) { exitReason = 'TAKE_PROFIT'; }
-
-      // Stop loss
-      if (!exitReason && edgeBps <= -params.stopLossBps) { exitReason = 'STOP_LOSS'; }
-
-      // Trailing stop
-      if (
-        !exitReason &&
-        pos.peakBps > params.trailingActivation &&
-        edgeBps < pos.peakBps - params.trailingDistance
-      ) {
-        exitReason = 'TRAILING_STOP';
-      }
-
-      // Time exit
-      if (!exitReason && holdingMin > params.maxHoldMinutes) { exitReason = 'TIME_EXIT'; }
-
-      if (exitReason) {
-        toRemove.push(i);
-        const exitSide: 'BUY' | 'SELL' = pos.side === 'BUY' ? 'SELL' : 'BUY';
-        this.pendingExits.push({
-          walletId: this.context?.wallet.walletId ?? 'unknown',
-          marketId: pos.marketId,
-          outcome: pos.outcome,
-          side: exitSide,
-          price: currentPrice,
-          size: pos.size,
-          strategy: this.name,
-        });
-      }
-    }
-
-    for (let i = toRemove.length - 1; i >= 0; i--) {
-      this.positions.splice(toRemove[i], 1);
-    }
+  /* -- Manage positions (OWNER EXIT LAW 2026-11-14) ------------------
+     NO TP / SL / trailing / time exits exist in this strategy. Positions
+     are held until the market resolves; the engine's settlement sweep
+     redeems them and calls onMarketResolved to clear our tracking. */
+  /** Resolution cleanup: the engine redeemed this market - drop tracking. */
+  override onMarketResolved(marketId: string): void {
+    this.positions = this.positions.filter((p) => p.marketId !== marketId);
   }
 
   /* ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━

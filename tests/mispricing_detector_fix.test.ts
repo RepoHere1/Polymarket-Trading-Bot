@@ -7,7 +7,7 @@ import { MarketData, WalletState } from '../src/types';
    1. no more dust-longshot entries (price band + real book required)
    2. NO orders priced as the complement of the YES book (was: YES bid)
    3. no fabricated fallback prices when the book is missing
-   4. open wallet positions adopted on restart → TIME_EXIT can drain
+   4. open wallet positions adopted on restart -> they ride to resolution (OWNER EXIT LAW)
    ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ */
 
 afterEach(() => {
@@ -135,8 +135,8 @@ describe('mispricing — per-outcome pricing', () => {
   });
 });
 
-describe('mispricing — orphan adoption on restart', () => {
-  it('adopts the wallet\'s open positions and TIME_EXITs them after 15 minutes', () => {
+describe('mispricing — orphan adoption on restart (OWNER EXIT LAW)', () => {
+  it('adopts the wallet\'s open positions; they RIDE — no TIME_EXIT drain', () => {
     vi.useFakeTimers();
     vi.setSystemTime(Date.now());
 
@@ -149,7 +149,8 @@ describe('mispricing — orphan adoption on restart', () => {
     const s = new MispricingArbitrageStrategy();
     s.initialize({ wallet, config: {} });
 
-    /* Market still cached at the entry price so no TP/SL fires early */
+    /* Market still cached at the entry price with a wide (still-mispriced)
+       spread — nothing should exit, not on adoption and not after 16 min. */
     s.onMarketUpdate(mkMarket({
       marketId: 'mkt-1',
       outcomePrices: [0.009, 0.991],
@@ -160,15 +161,47 @@ describe('mispricing — orphan adoption on restart', () => {
     }));
 
     s.managePositions();
-    expect(s.drainExitOrders()).toEqual([]); // fresh adoption — not yet 15 min
+    expect(s.drainExitOrders()).toEqual([]); // no mechanical exit on adoption
 
-    vi.advanceTimersByTime(16 * 60_000);
+    vi.advanceTimersByTime(16 * 60_000);     // past the old 15-min TIME_EXIT
+    s.managePositions();
+    expect(s.drainExitOrders()).toEqual([]); // law: orphans RIDE to resolution
+  });
+
+  it('SPREAD_NORMAL is the only exit: tightened spread sells at the real bid', () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(Date.now());
+
+    const wallet = mkWallet({
+      openPositions: [
+        { marketId: 'mkt-1', outcome: 'YES', size: 2, avgPrice: 0.42, realizedPnl: 0 },
+      ],
+    });
+    const s = new MispricingArbitrageStrategy();
+    s.initialize({ wallet, config: {} });
+
+    // Wide spread → still mispriced → hold (no TP/SL/time exit fires).
+    s.onMarketUpdate(mkMarket({
+      marketId: 'mkt-1',
+      outcomePrices: [0.42, 0.58],
+      midPrice: 0.42, bid: 0.41, ask: 0.43, spread: 0.02,
+    }));
+    s.managePositions();
+    expect(s.drainExitOrders()).toEqual([]);
+
+    // Spread tightens below 0.003 after 2+ min → the mispricing closed.
+    vi.advanceTimersByTime(3 * 60_000);
+    s.onMarketUpdate(mkMarket({
+      marketId: 'mkt-1',
+      outcomePrices: [0.42, 0.58],
+      midPrice: 0.42, bid: 0.415, ask: 0.4175, spread: 0.0025,
+    }));
     s.managePositions();
     const exits = s.drainExitOrders();
-    expect(exits).toHaveLength(2);
-    for (const exit of exits) {
-      expect(exit.side).toBe('SELL');
-      expect(exit.strategy).toBe('mispricing_arbitrage');
-    }
+    expect(exits).toHaveLength(1);
+    expect(exits[0].side).toBe('SELL');
+    expect(exits[0].outcome).toBe('YES');
+    expect(exits[0].price).toBeCloseTo(0.415, 3); // the real YES bid, not a mark
+    expect(exits[0].strategy).toBe('mispricing_arbitrage');
   });
 });

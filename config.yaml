@@ -162,10 +162,8 @@ strategy_config:
     # ── Entry ──
     ttl_seconds: 120
     allow_take_on_momentum: false
-    # ── Exit ──
-    take_profit_bps: 200
-    stop_loss_bps: 150
-    time_exit_hours: 48
+    # ── Exit — OWNER LAW 2026-11-14: NO TP/SL/time exits. Positions ride
+    # to resolution; the engine settlement sweep redeems winners at $1.00.
     # ── Risk ──
     max_daily_loss_pct: 0.03
     max_weekly_drawdown_pct: 0.08
