@@ -15,6 +15,28 @@ import type {
   AggressorSide, AlertType,
 } from './whale_types';
 
+/* ────────────────────────────────────────────────────────────
+   Batched list-page aggregates — mirrors the per-whale getters
+   (getWhaleTradeCount / getWhaleVolume / getWhaleDistinctMarkets /
+   getSettledPnl / getWinRate / 30d daily-metrics averages) so
+   /api/whales pages need ~4 queries per 200 whales instead of
+   9 × limit point queries. See WhaleDB.getWhaleListAggregates.
+   ──────────────────────────────────────────────────────────── */
+export interface WhaleListAggregates {
+  tradeCount: number;
+  volumeLifetime: number;
+  volume30d: number;
+  markets30d: number;
+  marketsLifetime: number;
+  settledPnl: number;
+  settledPnl30d: number;
+  winRate: number;
+  avgHoldMinutes: number;
+  avgSlippageBps: number;
+  consistencyScore: number;
+  whaleScore: number;
+}
+
 export class WhaleDB {
   private db: Database.Database;
 
@@ -23,6 +45,16 @@ export class WhaleDB {
     if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
     this.db = new Database(dbPath);
     this.db.pragma('journal_mode = WAL');
+    /* 2026-11-16 (dashboard-wedge incident): with the journal-mode default
+       synchronous=FULL, every one of the hundreds of small commits inside a
+       whale-analytics rebuild fsyncs the WAL — one 9k-trade whale's rebuild
+       alone stalled the event loop 4+s on the incident box, and dozens of
+       changed whales per 5-min tick froze the dashboard until the supervisor
+       killed the bot (endless wedge/restart cycle). WAL + synchronous=NORMAL
+       is the standard safe pairing: it never corrupts; a power loss can drop
+       only the very last commits, which ingestion re-fetches via API cursors
+       (whale_trades) and analytics rebuilds from trades (derived tables). */
+    this.db.pragma('synchronous = NORMAL');
     this.db.pragma('foreign_keys = ON');
     this.migrate();
     logger.info({ dbPath }, 'WhaleDB initialised');
@@ -759,6 +791,122 @@ export class WhaleDB {
       'SELECT COUNT(*) as cnt FROM whale_settlement_ledger WHERE whale_id = ? AND close_ts IS NOT NULL AND realized_pnl > 0',
     ).get(whaleId) as { cnt: number };
     return wins.cnt / total.cnt;
+  }
+
+  /* ────────────────────────────────────────────────────────────
+     Batched list-page aggregates (2026-11-16 dashboard-wedge fix).
+     enrichWhaleListItem used to fire 9 point queries PER whale —
+     450 synchronous better-sqlite3 calls for one /api/whales?limit=50
+     page (measured 1.7s against the 217MB production DB, far worse
+     under the bot's own write load). These GROUP BY passes compute
+     the identical numbers for a whole page in ~4 queries per 200 ids.
+     ──────────────────────────────────────────────────────────── */
+
+  getWhaleListAggregates(whaleIds: number[], sinceDateIso: string): Map<number, WhaleListAggregates> {
+    const out = new Map<number, WhaleListAggregates>();
+    const blanks = (): WhaleListAggregates => ({
+      tradeCount: 0,
+      volumeLifetime: 0,
+      volume30d: 0,
+      markets30d: 0,
+      marketsLifetime: 0,
+      settledPnl: 0,
+      settledPnl30d: 0,
+      winRate: 0,
+      avgHoldMinutes: 0,
+      avgSlippageBps: 0,
+      consistencyScore: 0,
+      whaleScore: 0,
+    });
+    // Every requested id gets an entry — whales with no rows anywhere return
+    // the all-zero defaults (identical to the old per-whale getters).
+    for (const id of whaleIds) out.set(id, blanks());
+    const CHUNK = 200; // stay well under SQLite's 999 host-parameter limit
+    for (let i = 0; i < whaleIds.length; i += CHUNK) {
+      const chunk = whaleIds.slice(i, i + CHUNK);
+      const placeholders = chunk.map(() => '?').join(',');
+
+      // 1) trades: lifetime + 30d volume/market-count in one pass
+      const tradeRows = this.db.prepare(`
+        SELECT whale_id,
+               COUNT(*) AS cnt,
+               COALESCE(SUM(notional_usd), 0) AS vol,
+               COUNT(DISTINCT market_id) AS mk,
+               COALESCE(SUM(CASE WHEN ts >= ? THEN notional_usd ELSE 0 END), 0) AS vol30,
+               COUNT(DISTINCT CASE WHEN ts >= ? THEN market_id END) AS mk30
+        FROM whale_trades
+        WHERE whale_id IN (${placeholders})
+        GROUP BY whale_id
+      `).all(sinceDateIso, sinceDateIso, ...chunk) as Array<{
+        whale_id: number; cnt: number; vol: number; mk: number; vol30: number; mk30: number;
+      }>;
+      for (const r of tradeRows) {
+        const a = out.get(r.whale_id) ?? blanks();
+        a.tradeCount = r.cnt;
+        a.volumeLifetime = r.vol;
+        a.volume30d = r.vol30;
+        a.marketsLifetime = r.mk;
+        a.markets30d = r.mk30;
+        out.set(r.whale_id, a);
+      }
+
+      // 2) settlement ledger: lifetime/30d PnL + win rate
+      const ledgerRows = this.db.prepare(`
+        SELECT whale_id,
+               COALESCE(SUM(realized_pnl), 0) AS pnl,
+               COALESCE(SUM(CASE WHEN close_ts >= ? THEN realized_pnl ELSE 0 END), 0) AS pnl30,
+               SUM(CASE WHEN close_ts IS NOT NULL THEN 1 ELSE 0 END) AS closed,
+               SUM(CASE WHEN close_ts IS NOT NULL AND realized_pnl > 0 THEN 1 ELSE 0 END) AS wins
+        FROM whale_settlement_ledger
+        WHERE whale_id IN (${placeholders})
+        GROUP BY whale_id
+      `).all(sinceDateIso, ...chunk) as Array<{
+        whale_id: number; pnl: number; pnl30: number; closed: number | null; wins: number | null;
+      }>;
+      for (const r of ledgerRows) {
+        const a = out.get(r.whale_id) ?? blanks();
+        a.settledPnl = r.pnl;
+        a.settledPnl30d = r.pnl30;
+        a.winRate = r.closed && r.closed > 0 ? (r.wins ?? 0) / r.closed : 0;
+        out.set(r.whale_id, a);
+      }
+
+      // 3) daily metrics (30d window): averages + latest-day score
+      const metricRows = this.db.prepare(`
+        SELECT whale_id,
+               AVG(avg_hold_minutes) AS ah,
+               AVG(avg_slippage_bps) AS asl,
+               AVG(consistency_score) AS cs
+        FROM whale_metrics_daily
+        WHERE whale_id IN (${placeholders}) AND date >= ?
+        GROUP BY whale_id
+      `).all(...chunk, sinceDateIso) as Array<{
+        whale_id: number; ah: number | null; asl: number | null; cs: number | null;
+      }>;
+      for (const r of metricRows) {
+        const a = out.get(r.whale_id) ?? blanks();
+        a.avgHoldMinutes = r.ah ?? 0;
+        a.avgSlippageBps = r.asl ?? 0;
+        a.consistencyScore = r.cs ?? 0;
+        out.set(r.whale_id, a);
+      }
+      const scoreRows = this.db.prepare(`
+        SELECT m.whale_id, m.score
+        FROM whale_metrics_daily m
+        JOIN (
+          SELECT whale_id, MAX(date) AS d
+          FROM whale_metrics_daily
+          WHERE whale_id IN (${placeholders}) AND date >= ?
+          GROUP BY whale_id
+        ) latest ON m.whale_id = latest.whale_id AND m.date = latest.d
+      `).all(...chunk, sinceDateIso) as Array<{ whale_id: number; score: number }>;
+      for (const r of scoreRows) {
+        const a = out.get(r.whale_id) ?? blanks();
+        a.whaleScore = r.score;
+        out.set(r.whale_id, a);
+      }
+    }
+    return out;
   }
 
   /* ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━

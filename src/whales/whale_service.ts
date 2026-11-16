@@ -5,7 +5,7 @@
    ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ */
 
 import { logger } from '../reporting/logs';
-import { WhaleDB } from './whale_db';
+import { WhaleDB, type WhaleListAggregates } from './whale_db';
 import { WhaleIngestion } from './whale_ingestion';
 import { WhaleAnalytics } from './whale_analytics';
 import { WhaleAlerts } from './whale_alerts';
@@ -132,7 +132,14 @@ export class WhaleService {
     orderBy?: string;
   }): { whales: WhaleListItem[]; total: number } {
     const result = this.db.listWhales(opts);
-    const enriched: WhaleListItem[] = result.whales.map((w) => this.enrichWhaleListItem(w));
+    /* Batched aggregates: ~4 GROUP BY queries per 200 whales replace the old
+       9-per-whale point queries (450 sync calls / 1.7s+ per 50-row page on the
+       production DB — a dashboard-wedge contributor, 2026-11-16). */
+    const since30d = new Date(Date.now() - 30 * 86_400_000).toISOString();
+    const aggregates = this.db.getWhaleListAggregates(result.whales.map((w) => w.id), since30d);
+    const enriched: WhaleListItem[] = result.whales.map((w) =>
+      this.enrichWhaleListItem(w, aggregates.get(w.id)),
+    );
     return { whales: enriched, total: result.total };
   }
 
@@ -463,20 +470,25 @@ export class WhaleService {
   /* ━━━━━━━━━━━━━━ Internal helpers ━━━━━━━━━━━━━━ */
 
   private analyticsRefreshRunning = false;
+  /* Max wall-clock work per 5-min analytics tick (ms). One heavy whale's
+     computeAllMetrics is a SYNCHRONOUS block (measured 1.4–4.4s per whale on
+     the 2026-11-16 incident box, worse under write contention); without a
+     budget, dozens of changed whales froze the dashboard for minutes and the
+     supervisor killed the bot in an endless wedge/restart cycle. Whales past
+     the budget defer to the next tick — their watermark is NOT advanced, so
+     they are guaranteed to be recomputed later. */
+  private analyticsTickBudgetMs = 15_000;
   /* whaleId → trade count at last compute. null until the first tick took a
      baseline (metrics computed by a previous process run stay valid — a
      recompute with unchanged trades is wasted multi-second SQL+CPU). */
   private analyticsWatermark: Map<number, number> | null = null;
 
-  /* STARVATION FIX (2026-11-15, "server turning off" root cause): the old
-     loop ran computeAllMetrics for up to 1000+ whales with NO await between
-     iterations — one giant synchronous block that froze the dashboard (and
-     every other timer) for minutes, every 5 minutes. The supervisor then
-     correctly saw the health checks fail and restarted the bot — an endless
-     wedge/restart cycle. Now: yield the event loop between whales so HTTP
-     stays responsive while the refresh streams, skip whales whose trades
-     have not changed since their last compute (watermark), and never overlap
-     runs. */
+  /* STARVATION FIX (2026-11-15, "server turning off" root cause; hardened
+     2026-11-16 after the whale corpus grew 172 → 1,122 and the old mitigations
+     were outrun): the analytics loop MUST yield the event loop on EVERY
+     iteration (including baseline/skip paths), never exceed the per-tick
+     budget, skip whales whose trades have not changed (watermark), and never
+     overlap runs. */
   private async refreshAllAnalytics(): Promise<void> {
     if (!this.running) return;
     if (this.analyticsRefreshRunning) {
@@ -485,37 +497,45 @@ export class WhaleService {
     }
     this.analyticsRefreshRunning = true;
     const baseline = this.analyticsWatermark === null;
+    const startedAt = Date.now();
+    let computed = 0;
+    let deferred = 0;
     try {
       const { whales } = this.db.listWhales({ trackingEnabled: true, limit: 1000 });
-      const nextWatermark = new Map<number, number>();
-      let computed = 0;
+      const watermark = baseline ? new Map<number, number>() : new Map(this.analyticsWatermark);
       for (const whale of whales) {
         if (!this.running) break;
+        /* Yield FIRST, every iteration — baseline snapshotting and unchanged-
+           whale skipping are also synchronous DB reads across 1,000+ whales
+           and must not run back-to-back either. */
+        await new Promise<void>((resolve) => setImmediate(resolve));
         const count = this.db.getWhaleTradeCount(whale.id);
-        nextWatermark.set(whale.id, count);
         if (baseline) {
           // First tick after boot: snapshot only — metrics computed by the
           // previous process run are still valid for unchanged trades.
+          watermark.set(whale.id, count);
           continue;
         }
         if (this.analyticsWatermark?.get(whale.id) === count) {
-          continue; // trades unchanged since last compute — metrics cannot change
+          watermark.set(whale.id, count); // trades unchanged — metrics cannot change
+          continue;
+        }
+        if (Date.now() - startedAt > this.analyticsTickBudgetMs) {
+          deferred++; // over budget: leave the OLD watermark so a later tick recomputes
+          continue;
         }
         this.analytics.computeAllMetrics(whale.id);
+        watermark.set(whale.id, count);
         computed++;
-        /* Give the event loop a turn between whales — dashboard requests,
-           SSE broadcasts, and engine timers must never wait for the whole
-           refresh to finish. */
-        await new Promise<void>((resolve) => setImmediate(resolve));
       }
-      this.analyticsWatermark = nextWatermark;
+      this.analyticsWatermark = watermark;
       if (baseline) {
         logger.info(
           { whales: whales.length },
           'Analytics baseline snapshotted (metrics from previous runs stay valid; only changed whales recompute)',
         );
       } else {
-        logger.debug({ computed }, 'Analytics refresh complete');
+        logger.debug({ computed, deferred, ms: Date.now() - startedAt }, 'Analytics refresh complete');
       }
     } catch (err) {
       logger.error({ err }, 'Analytics refresh error');
@@ -524,41 +544,33 @@ export class WhaleService {
     }
   }
 
-  private enrichWhaleListItem(w: Whale): WhaleListItem {
-    const thirtyDaysAgo = new Date(Date.now() - 30 * 86_400_000).toISOString();
-    const tradeCount = this.db.getWhaleTradeCount(w.id);
-    const volume = this.db.getWhaleVolume(w.id);
-    const volume30d = this.db.getWhaleVolume(w.id, thirtyDaysAgo);
-    const markets30d = this.db.getWhaleDistinctMarkets(w.id, thirtyDaysAgo);
-    const marketsLifetime = this.db.getWhaleDistinctMarkets(w.id);
-    const settledPnl = this.db.getSettledPnl(w.id);
-    const settledPnl30d = this.db.getSettledPnl(w.id, thirtyDaysAgo);
-    const winRate = this.db.getWinRate(w.id);
-    const metrics = this.db.getDailyMetrics(w.id, { fromDate: thirtyDaysAgo });
-    const avgHold = metrics.length > 0
-      ? metrics.reduce((s, m) => s + m.avgHoldMinutes, 0) / metrics.length
-      : 0;
-    const avgSlippage = metrics.length > 0
-      ? metrics.reduce((s, m) => s + m.avgSlippageBps, 0) / metrics.length
-      : 0;
-    const consistency = metrics.length > 0
-      ? metrics.reduce((s, m) => s + m.consistencyScore, 0) / metrics.length
-      : 0;
-    const whaleScore = metrics.length > 0 ? metrics[metrics.length - 1].score : 0;
+  private enrichWhaleListItem(w: Whale, agg?: WhaleListAggregates): WhaleListItem {
+    /* All numbers come from the batched GROUP BY aggregates (identical to the
+       per-whale getters — pinned by tests/whale_list_aggregates.test.ts).
+       A whale with no rows anywhere aggregates to all-zero defaults, matching
+       the old getters' behaviour for empty whales. */
+    const tradeCount = agg?.tradeCount ?? 0;
+    const winRate = agg?.winRate ?? 0;
+    const metricsAvg = {
+      avgHold: agg?.avgHoldMinutes ?? 0,
+      avgSlippage: agg?.avgSlippageBps ?? 0,
+      consistency: agg?.consistencyScore ?? 0,
+    };
+    const whaleScore = agg?.whaleScore ?? 0;
 
     return {
       ...w,
-      marketsTraded30d: markets30d,
-      marketsTraded_lifetime: marketsLifetime,
-      totalVolume30d: volume30d,
-      totalVolume_lifetime: volume,
-      realizedPnl30d: settledPnl30d,
-      realizedPnl_lifetime: settledPnl,
+      marketsTraded30d: agg?.markets30d ?? 0,
+      marketsTraded_lifetime: agg?.marketsLifetime ?? 0,
+      totalVolume30d: agg?.volume30d ?? 0,
+      totalVolume_lifetime: agg?.volumeLifetime ?? 0,
+      realizedPnl30d: agg?.settledPnl30d ?? 0,
+      realizedPnl_lifetime: agg?.settledPnl ?? 0,
       unrealizedPnl: 0, // Requires mark-to-market
       winRate,
-      avgHoldMinutes: avgHold,
-      avgSlippageBps: avgSlippage,
-      consistencyScore: consistency,
+      avgHoldMinutes: metricsAvg.avgHold,
+      avgSlippageBps: metricsAvg.avgSlippage,
+      consistencyScore: metricsAvg.consistency,
       whaleScore,
       scoreProvisional: tradeCount < this.config.provisionalMinTrades,
     };
