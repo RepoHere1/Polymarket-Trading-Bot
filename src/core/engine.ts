@@ -575,6 +575,14 @@ export class Engine {
           fee: fill.fee,
           proceeds: Number((fill.price * fill.size).toFixed(4)),
         });
+
+        // Notify the strategy with the ACTUAL exit fill (average price,
+        // filled size) — same honesty rule as the entry path. Hold-until-
+        // fill strategies (copy-trade whale-exit mirrors, market-making
+        // inventory) complete their lifecycle here; remove-at-queue
+        // strategies ignore SELL fills via their own notifyFill guard.
+        const filledExit: OrderRequest = { ...exitOrder, price: fill.price, size: fill.size };
+        runner.strategy.notifyFill(filledExit);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         consoleLog.error('ORDER', `[${runner.strategy.name}] Exit order failed: ${msg}`, {

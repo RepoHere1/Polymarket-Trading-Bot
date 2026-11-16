@@ -241,9 +241,12 @@ export class SpreadStrategy extends BaseStrategy {
           strategy: this.name,
         });
 
-        // Update local inventory tracking immediately
-        inv.yesShares -= exitSize;
-        inv.totalCost -= (inv.totalCost / Math.max(netYes, 1)) * exitSize;
+        /* Inventory is NOT touched here — it is decremented by notifyFill
+           when the exit SELL actually FILLS (the engine passes the real
+           fill price + size; partial fills shrink at the filled size).
+           If the exit does not cross the book, inventory stays intact and
+           the exit is re-emitted on a later tick. No double counting, no
+           phantom decrements for unfilled exits. */
       }
     }
   }

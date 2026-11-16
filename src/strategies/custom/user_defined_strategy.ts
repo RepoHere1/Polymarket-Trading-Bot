@@ -226,6 +226,10 @@ export class UserDefinedStrategy extends BaseStrategy {
   /* ── Position tracking via engine callback ──────────────────── */
   override notifyFill(order: OrderRequest): void {
     if (order.strategy !== this.name) return;
+    /* Only ENTRY (BUY) fills open tracked positions. The engine now
+       notifies exit fills too — a filled exit SELL must never be pushed
+       as a new (phantom) position. */
+    if (order.side !== 'BUY') return;
     this.positions.push({
       marketId: order.marketId,
       outcome: order.outcome,
