@@ -338,6 +338,31 @@ describe('WhaleAnalytics — Timing Analysis', () => {
     expect(shortWindow).toBeDefined();
     expect(shortWindow!.sampleSize).toBeGreaterThan(0);
   });
+
+  it('multi-market windows preserve exact semantics (linear rewrite 2026-11-15)', () => {
+    const whale = db.addWhale('0xtiming_exact');
+
+    // Two independent markets; expected values computed from the ORIGINAL
+    // O(trades²) definition: for each trade, the LAST same-market trade
+    // strictly later in time and inside the window is the reference price.
+    db.insertTrade(makeTrade(whale.id, 'a1', 'BUY', 0.50, 100, '2025-01-01T10:00:00Z', 'MKT-A'));
+    db.insertTrade(makeTrade(whale.id, 'a2', 'BUY', 0.55, 50, '2025-01-01T10:02:00Z', 'MKT-A'));
+    db.insertTrade(makeTrade(whale.id, 'a3', 'SELL', 0.60, 50, '2025-01-01T10:04:00Z', 'MKT-A'));
+    db.insertTrade(makeTrade(whale.id, 'b1', 'BUY', 0.40, 100, '2025-01-01T10:01:00Z', 'MKT-B'));
+    db.insertTrade(makeTrade(whale.id, 'b2', 'SELL', 0.45, 50, '2025-01-01T10:03:00Z', 'MKT-B'));
+
+    const windows = analytics.computeTimingAnalysis(whale.id);
+
+    // Every window (5/30/240/1440 min) sees the same three samples: all
+    // follow-up trades fall inside even the shortest window.
+    for (const w of windows) {
+      expect(w.sampleSize).toBe(3); // a1→a3, a2→a3, b1→b2
+      expect(w.favorableMovesPct).toBe(1); // all three moves favorable
+    }
+    // moves: a1 +2000bps, a2 +909.09bps, b1 +1250bps → avg 1386.36bps
+    const w5 = windows.find(w => w.windowMinutes === 5)!;
+    expect(w5.avgMoveSize).toBeCloseTo((2000 + 909.090909 + 1250) / 3, 1);
+  });
 });
 
 /* ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━

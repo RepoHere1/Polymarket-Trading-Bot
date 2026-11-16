@@ -462,16 +462,65 @@ export class WhaleService {
 
   /* ━━━━━━━━━━━━━━ Internal helpers ━━━━━━━━━━━━━━ */
 
+  private analyticsRefreshRunning = false;
+  /* whaleId → trade count at last compute. null until the first tick took a
+     baseline (metrics computed by a previous process run stay valid — a
+     recompute with unchanged trades is wasted multi-second SQL+CPU). */
+  private analyticsWatermark: Map<number, number> | null = null;
+
+  /* STARVATION FIX (2026-11-15, "server turning off" root cause): the old
+     loop ran computeAllMetrics for up to 1000+ whales with NO await between
+     iterations — one giant synchronous block that froze the dashboard (and
+     every other timer) for minutes, every 5 minutes. The supervisor then
+     correctly saw the health checks fail and restarted the bot — an endless
+     wedge/restart cycle. Now: yield the event loop between whales so HTTP
+     stays responsive while the refresh streams, skip whales whose trades
+     have not changed since their last compute (watermark), and never overlap
+     runs. */
   private async refreshAllAnalytics(): Promise<void> {
     if (!this.running) return;
+    if (this.analyticsRefreshRunning) {
+      logger.warn('Analytics refresh still running — skipping this 5-min tick');
+      return;
+    }
+    this.analyticsRefreshRunning = true;
+    const baseline = this.analyticsWatermark === null;
     try {
       const { whales } = this.db.listWhales({ trackingEnabled: true, limit: 1000 });
+      const nextWatermark = new Map<number, number>();
+      let computed = 0;
       for (const whale of whales) {
         if (!this.running) break;
+        const count = this.db.getWhaleTradeCount(whale.id);
+        nextWatermark.set(whale.id, count);
+        if (baseline) {
+          // First tick after boot: snapshot only — metrics computed by the
+          // previous process run are still valid for unchanged trades.
+          continue;
+        }
+        if (this.analyticsWatermark?.get(whale.id) === count) {
+          continue; // trades unchanged since last compute — metrics cannot change
+        }
         this.analytics.computeAllMetrics(whale.id);
+        computed++;
+        /* Give the event loop a turn between whales — dashboard requests,
+           SSE broadcasts, and engine timers must never wait for the whole
+           refresh to finish. */
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+      this.analyticsWatermark = nextWatermark;
+      if (baseline) {
+        logger.info(
+          { whales: whales.length },
+          'Analytics baseline snapshotted (metrics from previous runs stay valid; only changed whales recompute)',
+        );
+      } else {
+        logger.debug({ computed }, 'Analytics refresh complete');
       }
     } catch (err) {
       logger.error({ err }, 'Analytics refresh error');
+    } finally {
+      this.analyticsRefreshRunning = false;
     }
   }
 

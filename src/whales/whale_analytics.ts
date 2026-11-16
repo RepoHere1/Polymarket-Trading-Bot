@@ -269,35 +269,50 @@ export class WhaleAnalytics {
       }));
     }
 
+    /* STARVATION FIX (2026-11-15): the old loop ran allTrades.filter(...) for
+       EVERY trade × EVERY window — O(trades² × windows). A whale with 10k
+       trades = ~400M synchronous operations ≈ tens of seconds with the event
+       loop frozen (root cause of the "server turning off" 5-minute death
+       cycle). Semantics preserved exactly; complexity now O(trades × matches):
+       group trades by market (ts-sorted), then for each trade slide forward
+       through its own market's list while ts stays inside the window. The
+       reference price remains the LAST in-window trade of the same market. */
+    const byMarket = new Map<string, WhaleTrade[]>();
+    for (const t of allTrades) {
+      let list = byMarket.get(t.marketId);
+      if (!list) { list = []; byMarket.set(t.marketId, list); }
+      list.push(t);
+    }
+
     for (const windowMinutes of windows) {
-      // For each trade, check if a subsequent trade in the same market within the window
-      // shows the price moved favorably
       let favorableMoves = 0;
       let totalMoveSizeBps = 0;
       let sampleSize = 0;
 
-      for (let i = 0; i < allTrades.length; i++) {
-        const trade = allTrades[i];
-        const windowEnd = new Date(trade.ts).getTime() + windowMinutes * 60_000;
+      for (const trades of byMarket.values()) {
+        for (let i = 0; i < trades.length; i++) {
+          const trade = trades[i];
+          const windowEnd = new Date(trade.ts).getTime() + windowMinutes * 60_000;
+          const tradeTime = new Date(trade.ts).getTime();
 
-        // Find trades in same market within window
-        const laterTrades = allTrades.filter(
-          (t) =>
-            t.marketId === trade.marketId &&
-            new Date(t.ts).getTime() > new Date(trade.ts).getTime() &&
-            new Date(t.ts).getTime() <= windowEnd,
-        );
+          // Slide forward through the same market's trades inside the window
+          let refPrice: number | null = null;
+          for (let j = i + 1; j < trades.length; j++) {
+            const t = trades[j];
+            const tt = new Date(t.ts).getTime();
+            if (tt <= tradeTime) continue;
+            if (tt > windowEnd) break;
+            refPrice = t.price;
+          }
 
-        if (laterTrades.length === 0) continue;
-        sampleSize++;
+          if (refPrice === null) continue;
+          sampleSize++;
 
-        // Use the last trade in window as reference price
-        const refPrice = laterTrades[laterTrades.length - 1].price;
-        const moveBps = ((refPrice - trade.price) / trade.price) * 10_000;
-
-        const favorable = trade.side === 'BUY' ? moveBps > 0 : moveBps < 0;
-        if (favorable) favorableMoves++;
-        totalMoveSizeBps += Math.abs(moveBps);
+          const moveBps = ((refPrice - trade.price) / trade.price) * 10_000;
+          const favorable = trade.side === 'BUY' ? moveBps > 0 : moveBps < 0;
+          if (favorable) favorableMoves++;
+          totalMoveSizeBps += Math.abs(moveBps);
+        }
       }
 
       results.push({

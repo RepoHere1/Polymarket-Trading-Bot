@@ -15,9 +15,13 @@
 #   healthy            -> nothing to do (heartbeat logged every ~10 min)
 #   dead 3 checks in a row (>=90 s)
 #                     -> if the port is held by a WEDGED node process, kill
-#                        it (node ONLY - never any other process), then
-#                        relaunch via start_bot_detached.ps1 (env merge,
-#                        port guard, fresh logs).
+#                        it (node ONLY - never any other process), WAIT for
+#                        the port to actually clear (v2: the 09:13 relaunch
+#                        aborted because Stop-Process is async and netstat
+#                        still showed the dying listener), then relaunch via
+#                        start_bot_detached.ps1 with its output CAPTURED into
+#                        supervisor.log (v2: a silent ABORT was invisible),
+#                        then WAIT up to 120 s for the new bot to bind.
 #
 # What this deliberately does NOT do: touch lane state (OPERATOR LAW), touch
 # ENABLE_LIVE_TRADING beyond mechanically forwarding -Live (default PAPER),
@@ -54,6 +58,48 @@ function Test-Healthy {
     }
 }
 
+function Wait-PortFree([int]$maxSeconds) {
+    for ($i = 0; $i -lt $maxSeconds; $i++) {
+        if (-not (Get-PortOwner)) { return $true }
+        Start-Sleep -Seconds 1
+    }
+    return $false
+}
+
+function Wait-PortHealthy([int]$maxSeconds) {
+    for ($i = 0; $i -lt $maxSeconds; $i += 5) {
+        if (Test-Healthy) { return $true }
+        Start-Sleep -Seconds 5
+    }
+    return $false
+}
+
+function Start-Bot {
+    # v3: the launcher runs DETACHED with stdout to a file. Calling it via
+    # `& powershell @detached 2>&1 | Out-String` once BLOCKED for 13 minutes
+    # in the S4U task context (relaunch logged 09:27:11, "launcher said"
+    # 09:40:05) - the supervisor must never depend on a child pipe closing.
+    $detached = Join-Path $repo 'start_bot_detached.ps1'
+    $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $detached)
+    if ($Live) { $argList += '-Live' }
+    $launchOut = Join-Path $repo '.runtime\last_launch.txt'
+    Remove-Item $launchOut -ErrorAction SilentlyContinue
+    Start-Process powershell -WindowStyle Hidden -ArgumentList $argList -RedirectStandardOutput $launchOut
+    if (Wait-PortHealthy 120) {
+        SupLog ("bot is back UP (pid " + (Get-PortOwner) + ")")
+        if (Test-Path $launchOut) {
+            $txt = ((Get-Content $launchOut -Raw) -replace '\s+', ' ').Trim()
+            if ($txt) { SupLog ("launcher said: $txt") }
+        }
+    } else {
+        SupLog ("WARNING: bot did not become healthy within 120s - the 3-strike cycle will retry")
+        if (Test-Path $launchOut) {
+            $txt = ((Get-Content $launchOut -Raw) -replace '\s+', ' ').Trim()
+            if ($txt) { SupLog ("launcher said: $txt") }
+        }
+    }
+}
+
 SupLog ("supervisor started (pid $PID, port $port, LIVE=" + $(if ($Live) { 'true' } else { 'false' }) + ")")
 $fail = 0
 $beats = 0
@@ -75,7 +121,11 @@ while ($true) {
                 if ($proc -and $proc.ProcessName -eq 'node') {
                     SupLog ("killing wedged node bot pid $owner")
                     Stop-Process -Id $owner -Force -ErrorAction SilentlyContinue
-                    Start-Sleep -Seconds 2
+                    if (-not (Wait-PortFree 15)) {
+                        SupLog ("port $port still occupied 15s after kill - aborting this relaunch attempt")
+                        Start-Sleep -Seconds 30
+                        continue
+                    }
                 } elseif ($proc) {
                     SupLog ("port $port owned by NON-node process '$($proc.ProcessName)' - NOT killing, retrying in 60s")
                     Start-Sleep -Seconds 60
@@ -83,13 +133,11 @@ while ($true) {
                 }
             }
             SupLog ("relaunching bot via start_bot_detached.ps1" + $(if ($Live) { ' -Live' } else { '' }))
-            $detached = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $repo 'start_bot_detached.ps1'))
-            if ($Live) { $detached += '-Live' }
-            & powershell @detached
+            Start-Bot
             $fail = 0
-            Start-Sleep -Seconds 20  # give the bot time to bind before re-checking
             continue
         }
     }
     Start-Sleep -Seconds 30
 }
+
