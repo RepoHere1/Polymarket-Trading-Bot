@@ -1,5 +1,11 @@
 import { BaseStrategy, StrategyContext } from '../strategy_interface';
 import { Signal, MarketData, OrderRequest } from '../../types';
+import {
+  PROB_CEILING,
+  PROB_FLOOR,
+  kellyBankrollFraction,
+  marketFeePerShare,
+} from '../../quant/kalshibot_formulas';
 
 /* ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
    User-Defined Strategy – Configurable Template
@@ -27,7 +33,9 @@ import { Signal, MarketData, OrderRequest } from '../../types';
      rsiOverbought: 70,       // RSI sell threshold
      rsiOversold: 30,         // RSI buy threshold
      maxPositions: 8,         // Max simultaneous positions
-     positionSizePct: 0.02,   // % of capital per position
+     positionSizePct: 0.02,   // fixed-mode % of capital per position
+      sizing: 'kelly',         // 'kelly' (kalshibot port) | 'fixed'
+      kelly_fraction: 0.25,    // fraction of full Kelly (0.25 = quarter)
    }
    ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ */
 
@@ -43,6 +51,11 @@ interface UserParams {
   rsiOverbought: number;
   rsiOversold: number;
   maxPositions: number;
+  /** 'kelly' = exact fee-adjusted fractional Kelly (kalshibot port);
+   *  'fixed' = legacy positionSizePct × confidence sizing. */
+  sizing: 'fixed' | 'kelly';
+  /** Fraction of full Kelly when sizing === 'kelly' (0.25 = quarter). */
+  kellyFraction: number;
   positionSizePct: number;
 }
 
@@ -57,6 +70,8 @@ const DEFAULTS: UserParams = {
   rsiOverbought: 70,
   rsiOversold: 30,
   maxPositions: 8,
+  sizing: 'kelly',
+  kellyFraction: 0.25,
   positionSizePct: 0.02,
 };
 
@@ -80,8 +95,14 @@ export class UserDefinedStrategy extends BaseStrategy {
   /* ── Initialization: merge user config over defaults ─────────── */
   override initialize(context: StrategyContext): void {
     super.initialize(context);
-    const userCfg = (context.config ?? {}) as Partial<UserParams>;
-    this.params = { ...DEFAULTS, ...userCfg };
+    const userCfg = (context.config ?? {}) as Partial<UserParams> & {
+      kelly_fraction?: number;
+    };
+    this.params = {
+      ...DEFAULTS,
+      ...userCfg,
+      kellyFraction: userCfg.kelly_fraction ?? userCfg.kellyFraction ?? DEFAULTS.kellyFraction,
+    };
   }
 
   /* ── Market update ──────────────────────────────────────────── */
@@ -203,13 +224,27 @@ export class UserDefinedStrategy extends BaseStrategy {
         const market = this.markets.get(signal.marketId);
         const liquidity = market?.liquidity ?? 500;
 
-        const baseSize = capital * this.params.positionSizePct * signal.confidence;
-        const maxFromLiquidity = liquidity * 0.003;
-        const size = Math.max(1, Math.floor(Math.min(baseSize, maxFromLiquidity, 40)));
-
         const price = signal.side === 'BUY'
           ? Number(Math.min(0.5 + signal.edge, market?.bid ?? 0.5).toFixed(4))
           : Number(Math.max(0.5 - signal.edge, market?.ask ?? 0.5).toFixed(4));
+        const safePrice = Math.max(0.01, Math.min(0.99, price));
+
+        /* Sizing: 'kelly' = exact fee-adjusted fractional Kelly on the
+           executable price (brandononchain/kalshibot port — fullKelly =
+           q − (1−q)·risk/winProfit, fee from the real Gamma schedule),
+           clamped at 2.5× positionSizePct so config stays in control;
+           'fixed' = the legacy positionSizePct × confidence sizing. */
+        let dollars: number;
+        if (this.params.sizing === 'kelly') {
+          const winProb = Math.max(PROB_FLOOR, Math.min(PROB_CEILING, 0.5 + signal.edge));
+          const fee = market ? marketFeePerShare(market, safePrice) : 0;
+          const frac = kellyBankrollFraction(winProb, safePrice, fee, this.params.kellyFraction);
+          dollars = capital * Math.min(frac, this.params.positionSizePct * 2.5);
+        } else {
+          dollars = capital * this.params.positionSizePct * signal.confidence;
+        }
+        const maxFromLiquidity = liquidity * 0.003;
+        const size = Math.max(1, Math.floor(Math.min(dollars, maxFromLiquidity, 40) / safePrice));
 
         return {
           walletId,
@@ -313,5 +348,38 @@ export class UserDefinedStrategy extends BaseStrategy {
       if (recent[i] >= recent[i - 1]) rising++;
     }
     return rising >= (recent.length - 1) * 0.5;
+  }
+
+  /* ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+     kalshibot trend helpers (brandononchain/kalshibot port) —
+     available for custom generateSignals() logic
+     ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ */
+
+  /** Rate of Change over the last `windowSamples` snapshots, in %
+   *  (his bot/trend.js ROC: (current − past) / past × 100). */
+  protected computeROC(prices: number[], windowSamples = 15): number {
+    if (prices.length < 2) return 0;
+    const past = prices[Math.max(0, prices.length - 1 - windowSamples)];
+    if (!(past > 0)) return 0;
+    return ((prices[prices.length - 1] - past) / past) * 100;
+  }
+
+  /** Trend strength from the normalized EMA spread (his formula:
+   *  |fast − slow| / slow, where a 0.5% spread = full strength 1.0).
+   *  Returns 0 until both EMAs exist. */
+  protected computeTrendStrength(
+    prices: number[],
+    fastPeriod = 5,
+    slowPeriod = 15,
+    fullStrengthSpread = 0.005,
+  ): number {
+    const fast = this.computeEMA(prices, fastPeriod);
+    const slow = this.computeEMA(prices, slowPeriod);
+    if (fast.length === 0 || slow.length === 0) return 0;
+    const f = fast[fast.length - 1];
+    const s = slow[slow.length - 1];
+    if (!(s > 0)) return 0;
+    const spread = Math.abs(f - s) / s;
+    return Math.min(spread / fullStrengthSpread, 1.0);
   }
 }

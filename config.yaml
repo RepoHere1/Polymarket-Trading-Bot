@@ -140,6 +140,9 @@ strategy_config:
     spread_bps: 40
   momentum:
     lookback_minutes: 15
+  user_defined:
+    sizing: kelly          # kelly (kalshibot formula port) | fixed
+    kelly_fraction: 0.25   # fraction of full Kelly (0.25 = quarter-Kelly)
   filtered_high_prob_convergence:
     enabled: true
     # ── Market selection filters ──

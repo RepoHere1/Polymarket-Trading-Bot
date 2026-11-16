@@ -1,6 +1,7 @@
 import { BaseStrategy, StrategyContext } from '../strategy_interface';
 import { Signal, MarketData, OrderRequest } from '../../types';
 import { logger } from '../../reporting/logs';
+import { kellyBankrollFraction, marketFeePerShare } from '../../quant/kalshibot_formulas';
 
 /* ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
    Mispricing Arbitrage Strategy – Enhanced
@@ -210,9 +211,17 @@ export class MispricingArbitrageStrategy extends BaseStrategy {
 
         const liquidity = market.liquidity;
 
-        // Half-Kelly sizing
-        const winProb = 0.5 + signal.edge;
-        const kellyFrac = Math.max(0, (winProb * 2 - 1) / 1) / 2;
+        /* Exact fee-adjusted half-Kelly (brandononchain/kalshibot port):
+           fullKelly = q − (1−q)·risk/winProfit at the executable price,
+           fee from the market's real Gamma schedule. Replaces the old
+           (winProb·2−1)/2 approximation. */
+        const winProb = Math.max(0.01, Math.min(0.99, 0.5 + signal.edge));
+        const kellyFrac = kellyBankrollFraction(
+          winProb,
+          price,
+          marketFeePerShare(market, price),
+          0.5,
+        );
 
         const maxFromCapital = capital * Math.min(kellyFrac, 0.05);
         const maxFromLiquidity = liquidity * 0.008;

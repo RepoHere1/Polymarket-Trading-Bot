@@ -1,5 +1,6 @@
 import { BaseStrategy } from '../strategy_interface';
 import { Signal, MarketData, OrderRequest } from '../../types';
+import { kellyBankrollFraction, marketFeePerShare } from '../../quant/kalshibot_formulas';
 
 /* ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
    Cross-Market Arbitrage Strategy – Enhanced
@@ -203,13 +204,21 @@ export class CrossMarketArbitrageStrategy extends BaseStrategy {
 
         const market = this.markets.get(signal.marketId);
 
-        // Half-Kelly: f* = edge / odds, then halve
+        // Exact fee-adjusted half-Kelly (brandononchain/kalshibot port):
+        // fullKelly = q − (1−q)·risk/winProfit at the executable price,
+        // fee from the market's real Gamma schedule. Replaces the old
+        // edge/impliedOdds approximation.
         const price = signal.side === 'BUY'
           ? (market?.bid ?? 0.5)
           : (market?.ask ?? 0.5);
-        const impliedOdds = Math.max(0.1, (1 / Math.max(price, 0.01)) - 1);
-        const kellyFraction = Math.max(0, signal.edge / impliedOdds);
-        const halfKelly = kellyFraction / 2;
+        const safePrice = Math.min(Math.max(price, 0.01), 0.99);
+        const winProb = Math.max(0.01, Math.min(0.99, 0.5 + signal.edge));
+        const halfKelly = kellyBankrollFraction(
+          winProb,
+          safePrice,
+          market ? marketFeePerShare(market, safePrice) : 0,
+          0.5,
+        );
 
         const liquidity = market?.liquidity ?? 500;
 

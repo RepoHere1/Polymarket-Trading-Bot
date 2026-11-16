@@ -7,6 +7,7 @@ import {
 } from '../../types';
 import { TradeHistory, PricePoint } from '../../data/trade_history';
 import { logger } from '../../reporting/logs';
+import { kellyBankrollFraction, marketFeePerShare } from '../../quant/kalshibot_formulas';
 
 /* ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
    Default configuration – overridden by config.yaml values
@@ -661,9 +662,14 @@ export class FilteredHighProbConvergenceStrategy extends BaseStrategy {
     /* Entry price of the outcome we would actually buy — passive bid + tick
        on that outcome's own book (NO book = complement of the YES book). */
     const entryPrice = outcome === 'YES' ? m.bid + 0.001 : 1 - m.ask + 0.001;
-    const b = (1 - entryPrice) / Math.max(0.01, entryPrice);
-    const kelly = Math.max(0, (b * winProb - (1 - winProb)) / b);
-    return Math.min(0.05, kelly * 0.5); // half-Kelly, cap at 5% of capital
+    /* Exact fee-adjusted half-Kelly (brandononchain/kalshibot port) — the
+       same textbook form as the previous inline math (q − (1−q)·p/(1−p) at
+       fee 0), now fee-aware via the market's real Gamma schedule and
+       clamped to [0, 0.25] after the fraction. */
+    return Math.min(
+      0.05,
+      kellyBankrollFraction(winProb, entryPrice, marketFeePerShare(m, entryPrice), 0.5),
+    );
   }
 
   /* ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━

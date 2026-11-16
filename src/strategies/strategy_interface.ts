@@ -1,4 +1,9 @@
 import { MarketData, OrderOutcome, OrderRequest, Signal, WalletState } from '../types';
+import {
+  PROB_CEILING,
+  PROB_FLOOR,
+  kellyShareCount,
+} from '../quant/kalshibot_formulas';
 
 export interface StrategyContext {
   wallet: WalletState;
@@ -112,14 +117,45 @@ export abstract class BaseStrategy implements StrategyInterface {
       } else {
         price = Number((0.5 + signal.edge).toFixed(4));
       }
+      price = Number(Math.max(0.01, Math.min(0.99, price)).toFixed(4));
+
+      /* Default sizing (2026-11-16): exact fee-adjusted QUARTER-Kelly
+         from the kalshibot formula port (brandononchain/kalshibot) —
+         fullKelly = q − (1−q)·risk/winProfit on the executable price,
+         ×0.25 fraction, clamped by 5% of allocated capital and 0.5% of
+         real book liquidity. Replaces the old floor(10·confidence)
+         heuristic that ignored price, odds, fees and capital.
+         Strategies overriding sizePositions (all of them today) are
+         unaffected; SpreadStrategy inherits this via super() before its
+         inventory-skew adjustment. */
+      const wallet = this.context?.wallet;
+      const winProb = Math.max(PROB_FLOOR, Math.min(PROB_CEILING, 0.5 + signal.edge));
+      const bankroll = wallet?.availableBalance ?? 0;
+      const capital = wallet?.capitalAllocated ?? bankroll;
+      const kellyShares = bankroll > 0
+        ? kellyShareCount(
+            winProb,
+            price,
+            bankroll,
+            Math.min(capital * 0.05, bankroll),
+            market?.feeRate ?? 0,
+            1,
+            0.25,
+          )
+        : 0;
+      const liquidityCap =
+        market && market.liquidity > 0
+          ? Math.floor((market.liquidity * 0.005) / Math.max(price, 0.01))
+          : kellyShares;
+      const size = Math.max(1, Math.min(kellyShares, liquidityCap));
 
       return {
         walletId,
         marketId: signal.marketId,
         outcome: signal.outcome,
         side: signal.side,
-        price: Number(Math.max(0.01, Math.min(0.99, price)).toFixed(4)),
-        size: Math.max(1, Math.floor(10 * signal.confidence)),
+        price,
+        size,
         strategy: this.name,
       };
     });

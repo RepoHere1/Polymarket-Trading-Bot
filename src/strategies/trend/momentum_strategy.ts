@@ -2,6 +2,13 @@ import { BaseStrategy, StrategyContext } from '../strategy_interface';
 import { Signal, MarketData, OrderRequest } from '../../types';
 import { logger } from '../../reporting/logs';
 import { consoleLog } from '../../reporting/console_log';
+import {
+  PROB_CEILING,
+  PROB_FLOOR,
+  TrendIndicator,
+  kellyBankrollFraction,
+  marketFeePerShare,
+} from '../../quant/kalshibot_formulas';
 
 /* ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
    Momentum Strategy — Prediction Market Optimised (v2)
@@ -45,6 +52,20 @@ const ADX_MIN         = 0.15;
 const MA_CROSS_MIN_BPS = 10;
 const HISTORY_LENGTH  = 30;
 
+/* ── 1H-trend edge modulation (brandononchain/kalshibot port) ──
+   Dual-EMA crossover confirmed by Rate-of-Change, exactly his
+   bot/trend.js semantics, with periods scaled from his 720/2700/1800
+   one-second samples to this strategy's 30-snapshot history window.
+   With-trend entries get edge ×(1+TREND_BOOST), counter-trend entries
+   edge ×(1−TREND_PENALTY); warmup/neutral = ×1.0. ENTRIES ONLY —
+   never exits (OWNER EXIT LAW 2026-11-14). */
+const TREND_FAST   = 8;    // fast EMA period (samples)
+const TREND_SLOW   = 20;   // slow EMA period (samples)
+const TREND_ROC    = 15;   // ROC lookback (samples)
+const TREND_ROC_THRESHOLD = 0.02; // % — his default
+const TREND_BOOST  = 0.25; // with-trend: edge × 1.25 — his default
+const TREND_PENALTY = 0.40; // counter-trend: edge × 0.60 — his default
+
 /* ── Exit parameters (OWNER EXIT LAW 2026-11-14: NO TP, NO SL, NO trailing,
       NO time exit — the only price exit is a genuine trend REVERSAL signal;
       everything else rides to resolution via the engine settlement sweep) ── */
@@ -71,6 +92,9 @@ export class MomentumStrategy extends BaseStrategy {
   /* ── Rolling price+volume history per market ── */
   private priceHistory = new Map<string, PriceVolume[]>();
 
+  /* ── Per-market kalshibot trend indicators (edge modulation) ── */
+  private trendIndicators = new Map<string, TrendIndicator>();
+
   /* ── Managed positions (populated via notifyFill, NOT submitOrders) ── */
   private managedPositions = new Map<string, MomentumPosition>();
 
@@ -92,6 +116,19 @@ export class MomentumStrategy extends BaseStrategy {
     hist.push({ price: data.midPrice, volume: data.volume24h, timestamp: data.timestamp });
     if (hist.length > HISTORY_LENGTH) hist.shift();
     this.priceHistory.set(data.marketId, hist);
+
+    /* Feed the per-market kalshibot TrendIndicator (O(1) per sample) */
+    let ti = this.trendIndicators.get(data.marketId);
+    if (!ti) {
+      ti = new TrendIndicator({
+        fastPeriod: TREND_FAST,
+        slowPeriod: TREND_SLOW,
+        rocWindow: TREND_ROC,
+        rocThreshold: TREND_ROC_THRESHOLD,
+      });
+      this.trendIndicators.set(data.marketId, ti);
+    }
+    ti.update(data.midPrice, data.timestamp);
   }
 
   /* ── Position tracking via engine callback ── */
@@ -153,7 +190,9 @@ export class MomentumStrategy extends BaseStrategy {
           if (!isBullish && rsi < RSI_OVERSOLD) continue;
         }
 
-        const edgeRaw = Math.min(0.06, absDayChg * 0.4 + absWeekChg * 0.15);
+        /* kalshibot trend multiplier: with-trend edge ×1.25, counter ×0.60 */
+        const trendMult = this.trendMultiplier(marketId, isBullish ? 'YES' : 'NO');
+        const edgeRaw = Math.min(0.06, (absDayChg * 0.4 + absWeekChg * 0.15) * trendMult);
         const confidence = Math.min(0.80,
           0.35
           + Math.min(0.20, absDayChg * 2.5)
@@ -199,7 +238,8 @@ export class MomentumStrategy extends BaseStrategy {
       /* Bullish */
       if (shortAboveMed > 0 && medAboveLong > 0 && rsi > 30 && rsi < RSI_OVERBOUGHT && volConfirming) {
         microTrendHits++;
-        const edgeRaw = Math.min(0.05, shortAboveMed + medAboveLong * 0.5);
+        const trendMult = this.trendMultiplier(marketId, 'YES');
+        const edgeRaw = Math.min(0.05, (shortAboveMed + medAboveLong * 0.5) * trendMult);
         const confidence = Math.min(0.80,
           0.30 + adx * 0.25 + (crossBps / 200) * 0.15 + (volConfirming ? 0.1 : 0)
           + (market.spread < 0.03 ? 0.05 : 0),
@@ -212,7 +252,8 @@ export class MomentumStrategy extends BaseStrategy {
       /* Bearish */
       else if (shortAboveMed < 0 && medAboveLong < 0 && rsi > RSI_OVERSOLD && rsi < 70 && volConfirming) {
         microTrendHits++;
-        const edgeRaw = Math.min(0.05, Math.abs(shortAboveMed) + Math.abs(medAboveLong) * 0.5);
+        const trendMult = this.trendMultiplier(marketId, 'NO');
+        const edgeRaw = Math.min(0.05, (Math.abs(shortAboveMed) + Math.abs(medAboveLong) * 0.5) * trendMult);
         const confidence = Math.min(0.80,
           0.30 + adx * 0.25 + (crossBps / 200) * 0.15 + (volConfirming ? 0.1 : 0)
           + (market.spread < 0.03 ? 0.05 : 0),
@@ -269,9 +310,14 @@ export class MomentumStrategy extends BaseStrategy {
         : (market.outcomePrices[1] ?? 1 - market.outcomePrices[0]);
       const safePrice = Number(Math.max(0.02, Math.min(0.98, outcomePrice)).toFixed(4));
 
-      // Half-Kelly sizing capped at MAX_CAPITAL_PCT of available
-      const kellyFraction = signal.edge / Math.max(1 - signal.edge, 0.01);
-      const halfKelly = kellyFraction * 0.5;
+      /* Exact fee-adjusted half-Kelly (brandononchain/kalshibot port):
+         fullKelly = q − (1−q)·risk/winProfit on the executable price
+         with the market's real Gamma fee schedule. Replaces the old
+         edge/(1−edge) approximation. Caps unchanged: MAX_CAPITAL_PCT,
+         per-tick deployment, MAX_SHARES. */
+      const winProb = Math.max(PROB_FLOOR, Math.min(PROB_CEILING, 0.5 + signal.edge));
+      const feePerShare = marketFeePerShare(market, safePrice);
+      const halfKelly = kellyBankrollFraction(winProb, safePrice, feePerShare, 0.5);
       const maxDollars = Math.min(
         available * Math.min(halfKelly, MAX_CAPITAL_PCT),
         maxTickDeploy - deployedThisTick,
@@ -364,6 +410,14 @@ export class MomentumStrategy extends BaseStrategy {
   /** Resolution cleanup: the engine redeemed this market — drop tracking. */
   override onMarketResolved(marketId: string): void {
     this.managedPositions.delete(marketId);
+    this.trendIndicators.delete(marketId);
+  }
+
+  /* ── kalshibot trend edge multiplier (entries only — EXIT LAW safe) ── */
+  private trendMultiplier(marketId: string, side: 'YES' | 'NO'): number {
+    const ti = this.trendIndicators.get(marketId);
+    if (!ti) return 1.0;
+    return ti.getTrendMultiplier(side, { boost: TREND_BOOST, penalty: TREND_PENALTY });
   }
 
   /* ━━━━━━ Technical Indicator Helpers ━━━━━━ */

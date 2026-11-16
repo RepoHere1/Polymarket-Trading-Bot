@@ -25,6 +25,7 @@ import { BaseStrategy, StrategyContext } from '../strategy_interface';
 import { Signal, OrderRequest, OrderOutcome, OrderSide } from '../../types';
 import { logger } from '../../reporting/logs';
 import { consoleLog } from '../../reporting/console_log';
+import { kellyBankrollFraction } from '../../quant/kalshibot_formulas';
 import { fetchV2TradesPage, type LegacyDataApiTrade } from '../../data/polymarket_data_api';
 
 /* ━━━━━━━━━━━━━━ Configuration Interface ━━━━━━━━━━━━━━ */
@@ -701,10 +702,13 @@ export class CopyTradeStrategy extends BaseStrategy {
       }
 
       case 'kelly': {
-        // Half-Kelly sizing
-        const kellyFraction = signal.edge / Math.max(1 - signal.edge, 0.01);
-        const halfKelly = kellyFraction * 0.5;
-        const kellyDollars = available * Math.min(halfKelly, this.cfg.max_capital_per_trade_pct);
+        /* Exact fee-adjusted half-Kelly (brandononchain/kalshibot port):
+           fullKelly = q − (1−q)·risk/winProfit at the executable price.
+           Polymarket CLOB charges no taker fee today, so fee = 0 here.
+           Replaces the old edge/(1−edge) approximation. */
+        const winProb = Math.max(0.01, Math.min(0.99, 0.5 + signal.edge));
+        const kellyFrac = kellyBankrollFraction(winProb, Math.max(price, 0.01), 0, 0.5);
+        const kellyDollars = available * Math.min(kellyFrac, this.cfg.max_capital_per_trade_pct);
         size = Math.floor(kellyDollars / Math.max(price, 0.01));
         break;
       }

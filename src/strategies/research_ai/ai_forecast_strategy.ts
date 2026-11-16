@@ -1,5 +1,11 @@
 import { BaseStrategy } from '../strategy_interface';
 import { Signal, MarketData, OrderRequest } from '../../types';
+import {
+  normalCDF,
+  kellyBankrollFraction,
+  logReturnStdDev,
+  marketFeePerShare,
+} from '../../quant/kalshibot_formulas';
 
 /* ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
    AI Forecast Strategy – Enhanced Multi-Factor Ensemble
@@ -16,6 +22,8 @@ import { Signal, MarketData, OrderRequest } from '../../types';
    4. Volatility Regime – adapts thresholds based on realized vol
    5. Sentiment Proxy – price change velocity (acceleration)
    6. Liquidity Quality – bid-ask dynamics and depth
+    7. GBM Trend Significance – Φ(cumReturn/(σ·√n)) probability the
+       observed drift is statistically real (brandononchain/kalshibot)
 
    Regime detection:
    • TRENDING: momentum and mean-reversion agree on direction
@@ -26,8 +34,8 @@ import { Signal, MarketData, OrderRequest } from '../../types';
     * NO take-profit, NO stop-loss, NO trailing stop, NO time exit
     * Only signal exit: the market regime flipped while flat - winners
       ride to resolution ($1.00 / $0.00 redemption)
-    * Half-Kelly sizing capped at 3% of capital
-    * Factor agreement gate: minimum 3 of 6 factors must agree
+     * Exact fee-adjusted half-Kelly sizing (kalshibot port) capped at 3%
+     * Factor agreement gate: minimum 3 of 7 factors must agree
    ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ */
 
 const MIN_VOLUME = 1_500;
@@ -327,6 +335,34 @@ export class AiForecastStrategy extends BaseStrategy {
     return { direction: 'NEUTRAL', strength: 0, name: 'liquidity' };
   }
 
+  /* ── Factor 7: GBM trend significance (kalshibot port) ──────── */
+  /* brandononchain's GBM implied-probability shape applied to this
+     market's OWN realized price series: the probability the cumulative
+     drift is statistically real is Φ(z) with
+     z = cumReturn / (σ·√(n−1)), σ = log-return stdev of the series.
+     Real history only — flat/short series return NEUTRAL. */
+  protected gbmTrendFactor(prices: number[]): FactorResult {
+    if (prices.length < MIN_HISTORY) {
+      return { direction: 'NEUTRAL', strength: 0, name: 'gbm_trend' };
+    }
+    const sigma = logReturnStdDev(prices);
+    if (sigma <= 0) {
+      return { direction: 'NEUTRAL', strength: 0, name: 'gbm_trend' };
+    }
+    const cumReturn = (prices[prices.length - 1] - prices[0]) / Math.max(prices[0], 0.01);
+    const z = cumReturn / (sigma * Math.sqrt(prices.length - 1));
+    const prob = normalCDF(z);
+    const strength = Math.min(1, Math.abs(prob - 0.5) * 2);
+    if (strength < 0.1) {
+      return { direction: 'NEUTRAL', strength: 0, name: 'gbm_trend' };
+    }
+    return {
+      direction: cumReturn > 0 ? 'YES' : 'NO',
+      strength,
+      name: 'gbm_trend',
+    };
+  }
+
   /* ── Run all factors ────────────────────────────────────────── */
   private runFactors(
     _marketId: string,
@@ -342,6 +378,7 @@ export class AiForecastStrategy extends BaseStrategy {
       this.factorVolatility(prices, regime),
       this.factorAcceleration(prices),
       this.factorLiquidity(market),
+      this.gbmTrendFactor(prices),
     ];
   }
 
@@ -385,9 +422,21 @@ export class AiForecastStrategy extends BaseStrategy {
         const prices = this.priceHistory.get(signal.marketId) ?? [];
         const regime = this.detectRegime(prices);
 
-        // Kelly: f* = (p*b - q) / b where b = edge-based odds
-        const winProb = 0.5 + signal.edge;
-        const kellyFrac = Math.max(0, (winProb * 2 - 1)) / 2;
+        /* Exact fee-adjusted half-Kelly (brandononchain/kalshibot port):
+           fullKelly = q − (1−q)·risk/winProfit on the executable price,
+           fee from the market's real Gamma schedule. Replaces the old
+           (winProb·2−1)/2 approximation. */
+        const winProb = Math.max(0.01, Math.min(0.99, 0.5 + signal.edge));
+        const execPrice = signal.side === 'BUY'
+          ? Math.min(0.5 + signal.edge, market?.bid ?? 0.5)
+          : Math.max(0.5 - signal.edge, market?.ask ?? 0.5);
+        const safeExec = Number(Math.max(0.01, Math.min(0.99, execPrice)).toFixed(4));
+        const kellyFrac = kellyBankrollFraction(
+          winProb,
+          safeExec,
+          market ? marketFeePerShare(market, safeExec) : 0,
+          0.5,
+        );
 
         // Regime adjustment
         const regimeMult = regime === 'trending' ? 1.0 : regime === 'ranging' ? 0.7 : 0.5;
@@ -396,16 +445,12 @@ export class AiForecastStrategy extends BaseStrategy {
         const maxFromLiquidity = liquidity * 0.003;
         const size = Math.max(1, Math.floor(Math.min(maxFromCapital, maxFromLiquidity, 40)));
 
-        const price = signal.side === 'BUY'
-          ? Number(Math.min(0.5 + signal.edge, market?.bid ?? 0.5).toFixed(4))
-          : Number(Math.max(0.5 - signal.edge, market?.ask ?? 0.5).toFixed(4));
-
         return {
           walletId,
           marketId: signal.marketId,
           outcome: signal.outcome,
           side: signal.side,
-          price,
+          price: safeExec,
           size,
           strategy: this.name,
         };
