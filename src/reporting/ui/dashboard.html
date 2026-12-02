@@ -1137,10 +1137,15 @@ function renderSummaryLive(d){
      answers; PnL shows "—" while unknown — never a guessy $0.00. */
   const liveErr=(d.wallets||[]).filter(w=>w.mode==='LIVE'&&w.exchangeError).map(w=>w.exchangeError).join('; ').replace(/"/g,'&quot;');
   const capTitle=liveErr?('polymarket.us error: '+liveErr):'Real USD reported by polymarket.us';
-  const liveCap=(d.liveCapital===null||d.liveCapital===undefined)
+  /* REAL capital = exchange truth across the LIVE ACCOUNT wallets, whether or not
+     they host copy lanes. d.liveCapital is the LIVE THINGS tab figure and EXCLUDES
+     copy lanes, so it read "$0" while the account actually held two cents.
+     Cents are shown (2dp): real money must never round to $0. */
+  const acctTruth=(d.liveAccountUsd!==undefined)?d.liveAccountUsd:d.liveCapital;
+  const liveCap=(acctTruth===null||acctTruth===undefined)
     ?'<span style="color:var(--muted)" title="'+capTitle+'">syncing…</span>'
-    :usd(d.liveCapital,0);
-  const liveSynced=d.liveCapital!==null&&d.liveCapital!==undefined;
+    :usd(acctTruth,2);
+  const liveSynced=acctTruth!==null&&acctTruth!==undefined;
   const dashOr=v=>liveSynced?v:'<span style="color:var(--muted)" title="'+capTitle+'">—</span>';
   const liveR=d.liveRealizedPnl||0, liveU=d.liveUnrealizedPnl||0, liveT=liveR+liveU;
   /* Lane allotments here EXCLUDE copy lanes — the Copy Trading tab owns them
@@ -1148,7 +1153,7 @@ function renderSummaryLive(d){
   const laneBudgets=((d.wallets)||[]).filter(w=>w.mode==='LIVE_LANE'&&w.strategy!=='copy_trade').reduce((s,w)=>s+(w.capitalAllocated||0),0);
   $('#summary-live').innerHTML=
     '<div class="s-card"><div class="label">Active LIVE Wallets</div><div class="value">'+(d.liveActiveWallets ?? 0)+' <span style="font-size:12px;opacity:.65">of '+(d.liveTotalWallets ?? 0)+'</span></div></div>'+
-    '<div class="s-card"><div class="label">Real Capital (LIVE exchange)</div><div class="value" title="'+capTitle+'">'+liveCap+'</div><div style="font-size:11px;opacity:.6">LIVE lane allotments: '+usd(laneBudgets,0)+' of it</div></div>'+
+    '<div class="s-card"><div class="label">Real Capital (LIVE exchange)</div><div class="value" title="'+capTitle+'">'+liveCap+'</div><div style="font-size:11px;opacity:.6">LIVE lane allotments: '+usd(laneBudgets,2)+' of it</div></div>'+
     '<div class="s-card"><div class="label">Realized PnL (real)</div><div class="value '+pnlCls(liveR)+'">'+dashOr(usd(liveR))+'</div></div>'+
     '<div class="s-card"><div class="label">Unrealized PnL (real)</div><div class="value '+pnlCls(liveU)+'">'+dashOr(usd(liveU))+'</div></div>'+
     '<div class="s-card"><div class="label">Total PnL (real)</div><div class="value '+pnlCls(liveT)+'">'+dashOr(usd(liveT))+'</div></div>'+

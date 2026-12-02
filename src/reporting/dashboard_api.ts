@@ -61,6 +61,13 @@ export interface DashboardPayload {
   /** Real money: exchange-reported USD across synced LIVE wallets. null when a
       LIVE wallet exists but none has ever synced — real money is never guessed. */
   liveCapital: number | null;
+  /** Real money, one level up: exchange-reported USD across EVERY synced LIVE
+      ACCOUNT wallet, whether or not it hosts copy lanes (liveCapital above is the
+      LIVE THINGS tab figure and excludes copy lanes, so it can read $0 while the
+      account holds cents). LIVE_LANE never contributes: a lane reports the SAME
+      account balance, so summing lanes would multiply the account by the number
+      of lanes. null = no LIVE account, or none has answered the exchange yet. */
+  liveAccountUsd: number | null;
   /** Simulated capital (PAPER wallets only). Not money. */
   paperCapital: number;
   /** PnL from LIVE / LIVE_LANE wallets only (real fills on the exchange). */
@@ -245,10 +252,24 @@ export function buildDashboardPayload(
     paperTabEntries.reduce((s, e) => s + e.unrealizedPnl, 0).toFixed(4),
   );
 
+  /* Real money ACROSS THE ACCOUNTS, for callers that must not blend or double
+     count: LIVE account wallets are distinct accounts, each reporting its own
+     balance; a LIVE_LANE is a slice of one account and reports that same balance,
+     so it is excluded here by construction. */
+  const accountEntries = entries.filter((e) => e.mode === 'LIVE');
+  const syncedAccounts = accountEntries.filter((e) => e.exchangeSynced);
+  const liveAccountUsd: number | null =
+    accountEntries.length === 0
+      ? null
+      : syncedAccounts.length > 0
+        ? Number(syncedAccounts.reduce((s, e) => s + (e.exchangeUsd ?? 0), 0).toFixed(4))
+        : null;
+
   return {
     generatedAt: new Date().toISOString(),
     totalCapital,
     liveCapital,
+    liveAccountUsd,
     paperCapital,
     liveRealizedPnl,
     liveUnrealizedPnl,

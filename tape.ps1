@@ -141,13 +141,24 @@ function BuildHourlyReport {
     return
   }
 
-  # Money. paperCapital is allocated capital, so equity = capital + realized +
-  # unrealized; all three numbers are the server's, nothing is computed here that
-  # the dashboard does not also print.
-  $cap = [double]$d.paperCapital
+  # ── PAPER money, reconciled ──────────────────────────────────────────────────
+  # The dashboard headlines "Paper Capital (simulated) $350". That is the money
+  # ALLOCATED to the non-copy paper lanes — not cash sitting around — and the two
+  # numbers only look contradictory when nobody reconciles them. So reconcile:
+  #   cash (availableBalance) + positions (size x avgPrice) + unrealized = equity
+  # Every figure is read from /api/data; nothing is re-derived or invented.
+  $paperW = @($d.wallets | Where-Object { $_.mode -eq 'PAPER' -and $_.strategy -ne 'copy_trade' })
+  $cash = 0.0
+  $basis = 0.0
+  $alloc = 0.0
+  foreach ($w in $paperW) {
+    $cash += [double]$w.availableBalance
+    $alloc += [double]$w.capitalAllocated
+    foreach ($p in @($w.openPositions)) { $basis += [double]$p.size * [double]$p.avgPrice }
+  }
   $rez = [double]$d.paperRealizedPnl
   $unr = [double]$d.paperUnrealizedPnl
-  $equity = $cap + $rez + $unr
+  $equity = $cash + $basis + $unr
   $deltaTxt = ''
   $deltaCol = 'Gray'
   if ($null -ne $script:lastHour.equity) {
@@ -155,21 +166,36 @@ function BuildHourlyReport {
     $deltaTxt = ' | hour ' + (PnlText $delta)
     $deltaCol = PnlColour $delta
   }
-  $live = Money $d.liveCapital        # $null -> '?'  (never $0.00)
-  HourLine $deltaCol ("BAL    paper equity {0} = capital {1} {2} realized {3} unreal {4} | LIVE capital {5}{6}" -f `
-      (Money $equity), (Money $cap), '+', (PnlText $rez), (PnlText $unr), $live, $deltaTxt)
+  HourLine $deltaCol ("BAL    paper cash {0} + positions {1} = equity {2} | realized {3} unreal {4} | allocated {5} over {6} lanes{7}" -f `
+      (Money $cash), (Money $basis), (Money $equity), (PnlText $rez), (PnlText $unr), (Money $alloc), $paperW.Count, $deltaTxt)
 
-  # Exchange truth across EVERY LIVE / LIVE_LANE wallet - a different set from the
-  # "LIVE capital" headline above (which is non-copy LIVE ACCOUNT wallets only).
-  # Two different measures, two different labels: never two numbers that read like
-  # different universes. Real USDC on a paper-tagged tape is worth saying out loud.
-  $liveMoney = @($d.wallets | Where-Object { ($_.mode -eq 'LIVE' -or $_.mode -eq 'LIVE_LANE') -and $null -ne $_.exchangeUsd })
-  $liveSum = 0.0
-  foreach ($w in $liveMoney) { $liveSum += [double]$w.exchangeUsd }
-  if ($liveMoney.Count -gt 0) {
+  # ── REAL money, counted ONCE ─────────────────────────────────────────────────
+  # Every LIVE wallet shares ONE polymarket.us account and the exchange reports the
+  # SAME balance to each of them. Summing per wallet multiplies the account by the
+  # number of lanes — that is how this tape once printed "$0.08" for an account
+  # holding 2 cents. Account wallets are separate accounts (one per account, by
+  # construction); a lane is a slice of an account and never separate money.
+  $accts = @($d.wallets | Where-Object { $_.mode -eq 'LIVE' })
+  $lanes = @($d.wallets | Where-Object { $_.mode -eq 'LIVE_LANE' })
+  if ($accts.Count -gt 0 -or $lanes.Count -gt 0) {
+    $acctUsd = $null
+    if ($null -ne $d.liveAccountUsd) {
+      # Server-computed account truth (one field, one meaning, used by the page too).
+      $acctUsd = [double]$d.liveAccountUsd
+    } elseif (@($accts | Where-Object { $null -ne $_.exchangeUsd }).Count -gt 0) {
+      # Older server without the field: LIVE account wallets only, never lanes.
+      $acctUsd = (@($accts | Where-Object { $null -ne $_.exchangeUsd }) | Measure-Object -Property exchangeUsd -Sum).Sum
+    }
+    $txt = 'LIVE   account ' + (Money $acctUsd) + ' (exchange truth, ' + $accts.Count + ' account(s) — not per-lane)'
+    if ($lanes.Count -gt 0) {
+      $lb = 0.0
+      $lc = 0.0
+      foreach ($w in $lanes) { $lb += [double]$w.capitalAllocated; $lc += [double]$w.availableBalance }
+      $txt += ' | ' + $lanes.Count + ' lane(s) allotted ' + (Money $lb) + ', lane cash ' + (Money $lc)
+    }
     $col = 'DarkGray'
-    if ($liveSum -gt 0) { $col = 'Yellow' }
-    HourLine $col ("EXCH   {0} LIVE wallet(s), exchange truth {1}" -f $liveMoney.Count, (Money $liveSum))
+    if ($null -ne $acctUsd -and [double]$acctUsd -gt 0) { $col = 'Yellow' }
+    HourLine $col $txt
   }
 
   # Lanes / wallets
@@ -206,9 +232,17 @@ function BuildHourlyReport {
   if ($w) {
     $col = 'DarkCyan'
     if ($w.lastError) { $col = 'Yellow' }
-    $prog = if ($null -ne $w.scanProgress) { '{0:N1}%' -f [double]$w.scanProgress } else { '?' }
-    HourLine $col ("WHALES {0} | scan {1} {2}/{3} mkts | qualified {4} promoted {5} | batch {6} | err {7}" -f `
-        $w.status, $prog, $w.marketsScanned, $w.totalMarketsDiscovered, $w.qualifiedCount, $w.whalesPromoted, $w.batchNumber, $(if ($w.lastError) { $w.lastError } else { 'none' }))
+    $errTxt = if ($w.lastError) { $w.lastError } else { 'none' }
+    $discovered = [double]($w.totalMarketsDiscovered)
+    if ($discovered -le 0) {
+      # Right after a restart the scanner knows how many markets it has touched but
+      # has no denominator yet. "4/0 mkts" is not a fact anyone can act on.
+      HourLine $col ("WHALES {0} | warming up - {1} market(s) seen, no batch yet | err {2}" -f $w.status, $w.marketsScanned, $errTxt)
+    } else {
+      $prog = if ($null -ne $w.scanProgress) { '{0:N1}%' -f [double]$w.scanProgress } else { '?' }
+      HourLine $col ("WHALES {0} | scan {1} {2}/{3} mkts | qualified {4} promoted {5} | batch {6} | err {7}" -f `
+          $w.status, $prog, $w.marketsScanned, $w.totalMarketsDiscovered, $w.qualifiedCount, $w.whalesPromoted, $w.batchNumber, $errTxt)
+    }
   } else {
     HourLine 'Yellow' 'WHALES ? - scanner state unavailable'
   }

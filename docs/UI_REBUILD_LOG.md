@@ -369,6 +369,83 @@ to that URL, and its gates are green.
    the LIVE book is started by hand, deliberately, and refuses to boot unarmed.
    A LIVE supervisor is a separate decision for a later session.
 
+---
+
+## Session 4 — 2026-12-02 — "the charts are not there" / "9 fake cents"
+
+Both complaints were correct, and both had one root cause each. Recorded because
+each is the kind of thing that looks like a code bug and isn't.
+
+### 4.1 The charts were never being served
+
+`:3000` was serving the **pre-extraction page** (226,344 bytes, no `.cchart`,
+no `sparkSvg`). The process had been running since 07:13 — before the page moved
+out of the TypeScript file — and it holds its code in memory. Nothing was wrong
+with the chart; the page the owner was looking at had never contained it.
+
+**The rule this establishes:** a page change is not visible until
+`npm run build` **and** a process restart. Verify with a live fetch, not with the
+file on disk:
+
+```
+:3000  ->  230,994 bytes, .cchart yes, sparkSvg yes, sparkBoot yes
+```
+
+Then proven against real data (not synthetic series): `/api/trades/all` from the
+running bot, the page's own `sparkSvg`, every wallet rendered —
+**33 cards with a real curve, 4 on the honest empty state, 0 malformed**.
+
+### 4.2 The "$0.08" was my bug: one account counted four times
+
+Every LIVE wallet shares ONE polymarket.us account and the exchange reports the
+**same** balance to each. The tape summed `exchangeUsd` across all four:
+
+```
+live_main        $0.02038
+Poly-LIVE-01     $0.02038   <- same account
+Poly-LIVE-02     $0.02038   <- same account
+vinii-b9197f     $0.02038   <- same account
+                ---------
+tape printed     $0.0815    = the account x 4
+```
+
+Fixed: the account is counted **once** (account wallets only), and lane
+allotments are shown as allotments, never as money:
+
+```
+LIVE   account $0.02 (exchange truth, 1 account(s) - not per-lane) | 3 lane(s) allotted $60.00, lane cash $0.06
+```
+
+The same double-count risk existed on the page in reverse: `liveCapital` is the
+**LIVE THINGS tab** figure and excludes copy lanes, so it rendered **$0** while
+the account held two cents. Added one authoritative field to the payload —
+`liveAccountUsd` — used by both the page and the tape, so there is exactly one
+number with one meaning. Real money also renders at 2dp now: `$0.02` must never
+round to `$0`.
+
+### 4.3 "$350 on the page vs $344 in the tape" was a labelling failure
+
+`$350` is capital **allocated** to the 7 non-copy paper lanes, not cash. The tape
+said "equity ... capital 350" and invited exactly the wrong reading. It now
+reconciles the page's own headline instead of contradicting it:
+
+```
+BAL  paper cash $205.90 + positions $139.39 = equity $344.76 | realized -4.72 unreal -0.53 | allocated $350.00 over 7 lanes
+```
+
+`cash` = Σ availableBalance, `positions` = Σ size × avgPrice, `equity` = cash +
+positions + unrealized. All three read from `/api/data`; nothing re-derived.
+
+### 4.4 One more untruth spotted while looking
+
+The whale line printed `scan 10.0% 4/0 mkts` right after a restart — a scanner
+with counts but no denominator. It now says what is actually known:
+`WHALES scanning | warming up - 4 market(s) seen, no batch yet`.
+
+Both books carry identical logic; LIVE keeps only its own deltas (title, stamp,
+logo, `#ff2b2b`, port 3002, tag LIVE).
+
+
 
 
 
