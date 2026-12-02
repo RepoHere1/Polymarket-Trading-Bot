@@ -1153,7 +1153,7 @@ function renderSummaryLive(d){
   const laneBudgets=((d.wallets)||[]).filter(w=>w.mode==='LIVE_LANE'&&w.strategy!=='copy_trade').reduce((s,w)=>s+(w.capitalAllocated||0),0);
   $('#summary-live').innerHTML=
     '<div class="s-card"><div class="label">Active LIVE Wallets</div><div class="value">'+(d.liveActiveWallets ?? 0)+' <span style="font-size:12px;opacity:.65">of '+(d.liveTotalWallets ?? 0)+'</span></div></div>'+
-    '<div class="s-card"><div class="label">Real Capital (LIVE exchange)</div><div class="value" title="'+capTitle+'">'+liveCap+'</div><div style="font-size:11px;opacity:.6">LIVE lane allotments: '+usd(laneBudgets,2)+' of it</div></div>'+
+    '<div class="s-card"><div class="label">Real Capital (LIVE exchange)</div><div class="value" title="'+capTitle+'">'+liveCap+'</div><div style="font-size:11px;opacity:.6">lane caps '+usd(laneBudgets,2)+' — budgets, not cash</div></div>'+
     '<div class="s-card"><div class="label">Realized PnL (real)</div><div class="value '+pnlCls(liveR)+'">'+dashOr(usd(liveR))+'</div></div>'+
     '<div class="s-card"><div class="label">Unrealized PnL (real)</div><div class="value '+pnlCls(liveU)+'">'+dashOr(usd(liveU))+'</div></div>'+
     '<div class="s-card"><div class="label">Total PnL (real)</div><div class="value '+pnlCls(liveT)+'">'+dashOr(usd(liveT))+'</div></div>'+
