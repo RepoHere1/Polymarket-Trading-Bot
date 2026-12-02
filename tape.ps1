@@ -88,16 +88,31 @@ function HourLine([string]$color, [string]$text) {
 }
 
 function J([string]$path) {
+  # Read the RAW WIRE BYTES and decode them as UTF-8 here, deliberately not via
+  # Invoke-WebRequest: PowerShell 5.1 decodes a charset-less application/json
+  # body as Latin-1 and then hands back a RE-ENCODED stream, so a "decode it as
+  # UTF-8 myself" step on top of that double-decodes. That is exactly how the
+  # bot's multiply sign (U+00D7, "x6 shares") reached this tape as two
+  # replacement characters and printed "??6". HttpWebRequest gives real bytes.
+  $req = $null
   try {
-    $resp = Invoke-WebRequest -Uri ($Base + $path) -TimeoutSec 15 -UseBasicParsing
-    # Decode the bytes as UTF-8 ourselves. The server sends `application/json`
-    # with no charset, and PowerShell 5.1 then guesses Latin-1 — which turns the
-    # bot's "x6 @ $0.22" multiplication sign into two replacement characters
-    # before this script ever sees it. Bytes are the truth; sniffing is not.
-    $bytes = $resp.RawContentStream.ToArray()
+    $req = [System.Net.HttpWebRequest]::Create($Base + $path)
+    $req.Method = 'GET'
+    $req.Timeout = 15000
+    $req.ReadWriteTimeout = 15000
+    $req.UserAgent = 'polymarket-tape'
+    $resp = $req.GetResponse()
+    try {
+      $ms = New-Object System.IO.MemoryStream
+      $resp.GetResponseStream().CopyTo($ms)
+      $bytes = $ms.ToArray()
+    } finally { $resp.Close() }
     if (-not $bytes -or $bytes.Length -eq 0) { return $null }
-    return ([System.Text.Encoding]::UTF8.GetString($bytes) | ConvertFrom-Json)
+    $text = [System.Text.Encoding]::UTF8.GetString($bytes)
+    if (-not $text.Trim()) { return $null }
+    return ($text | ConvertFrom-Json)
   } catch { return $null }
+  finally { if ($req) { try { $req.Abort() } catch { } } }
 }
 
 # TRUE liveness: a REFUSED TCP connect is the only proof the server is down.

@@ -445,6 +445,30 @@ with counts but no denominator. It now says what is actually known:
 Both books carry identical logic; LIVE keeps only its own deltas (title, stamp,
 logo, `#ff2b2b`, port 3002, tag LIVE).
 
+### 4.5 `??1` — and a correction to §2.3
+
+The owner asked what the `??` in `Risk rejected ... BUY YES ??1` meant. It was the
+multiply sign in "×1 share", destroyed on the way to the screen — **and my §2.3
+fix was the wrong fix**, so this section supersedes it.
+
+What actually happens: the server wrote correct UTF-8 (`×` = `C3 97`); the body
+carried no charset, so PowerShell 5.1 decoded it as Latin-1 and handed back a
+**re-encoded** stream. §2.3 then decoded *that* as UTF-8 — a double decode — which
+turned one `×` into two replacement characters. Hence `??`.
+
+Two independent fixes, because each stands on its own:
+
+1. **Server** (`dashboard_server.ts`): `Content-Type: application/json; charset=utf-8`.
+   The body always was UTF-8; now it says so, for every client, not just this tape.
+2. **Tape** (`J()`): read the raw wire bytes with `HttpWebRequest` and decode them
+   as UTF-8 once. It no longer relies on PowerShell's charset sniffing at all, so
+   it stays correct against an older server too (timeouts preserved: 15 s connect,
+   15 s read).
+
+Verified live: `BUY NO x1`, `BUY YES x2`, and **zero** `??` occurrences in a
+20-second run.
+
+
 
 
 

@@ -689,7 +689,11 @@ function readBody(req: http.IncomingMessage): Promise<Record<string, unknown>> {
 
 function json(res: http.ServerResponse, status: number, body: unknown): void {
   res.writeHead(status, {
-    'Content-Type': 'application/json',
+    /* charset matters: without it PowerShell 5.1 and other clients guess
+       Latin-1 and shatter every non-ASCII character in the payload (the bot's
+       "x1 share" multiply sign arrived as two replacement characters on the
+       tape). The body IS UTF-8 — say so. */
+    'Content-Type': 'application/json; charset=utf-8',
     'Access-Control-Allow-Origin': '*',
     'Access-Control-Allow-Methods': 'GET,POST,DELETE,OPTIONS',
     'Access-Control-Allow-Headers': 'Content-Type',
