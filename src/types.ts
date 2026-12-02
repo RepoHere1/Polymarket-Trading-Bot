@@ -39,6 +39,14 @@ export interface AppConfig {
 
 export type OrderSide = 'BUY' | 'SELL';
 export type OrderOutcome = 'YES' | 'NO';
+/**
+ * Time-in-force. FOK (or omitted) = taker-only, the legacy engine behavior:
+ * whatever does not cross the live book immediately dies. GTC = maker-
+ * capable: unfilled size RESTS on the PAPER wallet's simulated book and is
+ * filled as a MAKER (its own limit price, zero fee) when the live book
+ * crosses it. Only strategies that quote passively (market_making) set it.
+ */
+export type TimeInForce = 'FOK' | 'GTC';
 
 export interface OrderRequest {
   walletId: string;
@@ -48,6 +56,8 @@ export interface OrderRequest {
   price: number;
   size: number;
   strategy: string;
+  /** Optional; FOK/omitted = immediate taker-only execution. */
+  timeInForce?: TimeInForce;
 }
 
 export interface OrderFill {

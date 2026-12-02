@@ -1,6 +1,6 @@
 import { PaperWallet, PaperMarketData } from './paper_wallet';
 import { PolymarketWallet, polyUsaClientFactory, type PolymarketClientLike } from './polymarket_wallet';
-import { WalletState, WalletConfig, TradeRecord } from '../types';
+import { WalletState, WalletConfig, TradeRecord, TimeInForce } from '../types';
 import { logger } from '../reporting/logs';
 
 import { OrderbookStream } from '../data/orderbook_stream';
@@ -16,6 +16,8 @@ export interface ExecutionWallet {
     side: 'BUY' | 'SELL';
     price: number;
     size: number;
+    /** GTC = PAPER maker-resting (LIVE wallets ignore it). */
+    timeInForce?: TimeInForce;
   }): Promise<OrderFill | null>;
   updateBalance(delta: number): void;
   /** Optional: set the cash balance to an explicit value (PAPER wallets only). */

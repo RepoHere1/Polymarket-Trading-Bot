@@ -14,6 +14,8 @@ export class TradeExecutor {
       side: order.side,
       price: order.price,
       size: order.size,
+      /* GTC carries through to PAPER maker-resting; LIVE ignores it. */
+      ...(order.timeInForce ? { timeInForce: order.timeInForce } : {}),
     });
   }
 }

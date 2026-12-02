@@ -1,6 +1,6 @@
 import { Scheduler } from './scheduler';
 import { OrderbookStream } from '../data/orderbook_stream';
-import { ClobFetcher } from '../data/clob_fetcher';
+import { ClobFetcher, OrderBook } from '../data/clob_fetcher';
 import { WalletManager } from '../wallets/wallet_manager';
 import { OrderRouter } from '../execution/order_router';
 import { StrategyInterface } from '../strategies/strategy_interface';
@@ -9,12 +9,84 @@ import { AppConfig, MarketData, OrderOutcome, OrderRequest } from '../types';
 import { logger } from '../reporting/logs';
 import { consoleLog } from '../reporting/console_log';
 import { matchAgainstBook } from '../paper_trading/book_matcher';
-import { PaperWallet } from '../wallets/paper_wallet';
+import { PaperWallet, restingQuoteCrossed } from '../wallets/paper_wallet';
 
 interface StrategyRunner {
   strategy: StrategyInterface;
   walletId: string;
   config: Record<string, unknown>;
+}
+
+/* ── Depth visibility (owner ask 2026-11-17: "make depth visible, get better
+      eyes") — a drop at the depth gate must carry the REAL book it was judged
+      against plus a precise reason. Snapshot is log-only: never used for
+      pricing, sizing, or fills. ── */
+
+interface DepthLevel {
+  price: number;
+  size: number;
+}
+
+/** Compact snapshot of the live CLOB book as the depth check saw it. */
+interface DepthBookView {
+  bestBid: DepthLevel | null;
+  bestAsk: DepthLevel | null;
+  bidLevels: number;
+  askLevels: number;
+  /** Best level on the side this order must cross (ask for BUY, bid for SELL). */
+  touch: DepthLevel | null;
+  /** Cumulative size across every level on the crossing side. */
+  crossingDepth: number;
+  /** First three levels of the crossing side, best first. */
+  topLevels: DepthLevel[];
+}
+
+function roundLevel(level: DepthLevel): DepthLevel {
+  return { price: Number(level.price.toFixed(4)), size: Number(level.size.toFixed(2)) };
+}
+
+function summarizeDepthBook(book: OrderBook, side: 'BUY' | 'SELL'): DepthBookView {
+  const crossing = side === 'BUY' ? book.asks : book.bids;
+  return {
+    bestBid: book.bids[0] ? roundLevel(book.bids[0]) : null,
+    bestAsk: book.asks[0] ? roundLevel(book.asks[0]) : null,
+    bidLevels: book.bids.length,
+    askLevels: book.asks.length,
+    touch: crossing[0] ? roundLevel(crossing[0]) : null,
+    crossingDepth: Number(crossing.reduce((sum, l) => sum + l.size, 0).toFixed(2)),
+    topLevels: crossing.slice(0, 3).map(roundLevel),
+  };
+}
+
+/**
+ * Explains exactly WHY a taker walk of the live book found nothing. A
+ * maker-style quote that simply does not cross is the common case
+ * (market_making quotes inside the spread on purpose) — the reason must say
+ * so with real numbers instead of a generic shrug.
+ */
+function noVisibleDepthReason(order: { side: 'BUY' | 'SELL'; price: number }, book: OrderBook): string {
+  if (order.side === 'BUY') {
+    if (book.asks.length === 0) {
+      return 'no visible depth at limit — book has no asks (one-sided/empty book)';
+    }
+    const best = book.asks[0];
+    if (best.price > order.price) {
+      const gap = best.price - order.price;
+      return `no visible depth at limit — best ask ${best.price.toFixed(4)} (size ${best.size.toFixed(2)}) sits +${gap.toFixed(4)} above the BUY limit — non-marketable (maker-style quote)`;
+    }
+    const crossable = book.asks.filter((a) => a.price <= order.price);
+    return `no visible depth at limit — ${crossable.length} ask level(s) at/below the limit carry zero size`;
+  }
+  if (book.bids.length === 0) {
+    return 'no visible depth at limit — book has no bids (one-sided/empty book)';
+  }
+  const best = book.bids[0];
+  if (best.price < order.price) {
+    const gap = order.price - best.price;
+    return `no visible depth at limit — best bid ${best.price.toFixed(4)} (size ${best.size.toFixed(2)}) sits -${gap.toFixed(4)} below the SELL limit — non-marketable (maker-style quote)`;
+  }
+  const crossable = book.bids.filter((b) => b.price >= order.price);
+  return `no visible depth at limit — ${crossable.length} bid level(s) at/above the limit carry zero size`;
 }
 
 export class Engine {
@@ -44,7 +116,7 @@ export class Engine {
    * the order is dropped up front; if only part of the size is visible,
    * that is flagged and the wallet fills whatever is really there.
    */
-  private async checkDepth(order: OrderRequest): Promise<{ filledSize: number; reason?: string }> {
+  private async checkDepth(order: OrderRequest): Promise<{ filledSize: number; reason?: string; book?: DepthBookView }> {
     /* Whale-copy markets can live outside the broadcast snapshot — backfill
        REAL gamma metadata on demand instead of dropping the order. Fills are
        still matched against the live CLOB book; this is metadata only. */
@@ -64,7 +136,8 @@ export class Engine {
     const match = matchAgainstBook(book, { side: order.side, limitPrice: order.price, size: order.size });
     return {
       filledSize: match.filledSize,
-      reason: match.filledSize === 0 ? 'no visible depth at limit' : undefined,
+      reason: match.filledSize === 0 ? noVisibleDepthReason(order, book) : undefined,
+      book: summarizeDepthBook(book, order.side),
     };
   }
 
@@ -269,6 +342,106 @@ export class Engine {
     return new Set(this.pausedWallets);
   }
 
+  /* ━━━━━━━━━━━━━━ Resting maker quotes (true maker simulation — owner ask
+     2026-11-17) ━━━━━━━━━━━━━━
+     GTC orders whose taker walk found nothing REST on the wallet's simulated
+     book. This sweep checks every resting quote against the LIVE CLOB book
+     each tick and fills it as a MAKER when the book crosses it: a resting
+     BUY is lifted once the best ask reaches its limit; a resting SELL is
+     hit once the best bid reaches its limit. Fill price is always the
+     quote's own limit; maker fee is zero (makers pay nothing). PAPER only —
+     on LIVE the exchange itself rests and fills GTC orders. */
+
+  private restingSweepInFlight = false;
+
+  private async sweepRestingQuotes(): Promise<void> {
+    if (this.restingSweepInFlight) return;
+    this.restingSweepInFlight = true;
+    try {
+      for (const runner of this.runners) {
+        try {
+          const wallet = this.walletManager.getWallet(runner.walletId);
+          if (!(wallet instanceof PaperWallet)) continue; // LIVE resting is exchange-side
+
+          const expired = wallet.expireRestingQuotes();
+          if (expired > 0) {
+            consoleLog.debug('ORDER', `[${runner.strategy.name}] ${expired} resting quote(s) expired unfilled (TTL)`, {
+              walletId: runner.walletId,
+              expired,
+            });
+          }
+
+          const quotes = wallet.getRestingQuotes();
+          if (quotes.length === 0) continue;
+
+          /* OPERATOR LAW: a lane the operator paused never trades. Its
+             resting quotes idle here and age out via TTL — they must not
+             fill while the lane is paused. */
+          if (this.pausedWallets.has(runner.walletId)) continue;
+
+          const books = new Map<string, OrderBook | null>();
+          for (const quote of quotes) {
+            if (!books.has(quote.tokenId)) {
+              // Real book or nothing — never fabricate a cross.
+              books.set(quote.tokenId, await this.clobFetcher.fetchOrderBook(quote.tokenId));
+            }
+            const book = books.get(quote.tokenId);
+            if (!book || !restingQuoteCrossed(quote, book)) continue;
+
+            const fill = wallet.fillResting(quote.id);
+            if (!fill) continue; // clamped to zero at fill time (balance/shares)
+
+            /* Same honesty rule as the entry path: the strategy is told the
+               REAL fill (its own limit price, the filled size). */
+            const filledOrder: OrderRequest = {
+              walletId: runner.walletId,
+              marketId: quote.marketId,
+              outcome: quote.outcome,
+              side: quote.side,
+              price: fill.price,
+              size: fill.size,
+              strategy: runner.strategy.name,
+            };
+            try {
+              runner.strategy.notifyFill(filledOrder);
+            } catch (err: unknown) {
+              const msg = err instanceof Error ? err.message : String(err);
+              logger.error({ walletId: runner.walletId, strategy: runner.strategy.name, err: msg }, 'notifyFill failed on maker fill (fill stands)');
+            }
+
+            logger.info({
+              walletId: runner.walletId,
+              strategy: runner.strategy.name,
+              marketId: quote.marketId,
+              side: quote.side,
+              outcome: quote.outcome,
+              price: fill.price,
+              size: fill.size,
+              fee: fill.fee,
+            }, 'Maker fill — resting quote crossed by the live book');
+            consoleLog.success('FILL', `[${runner.strategy.name}] MAKER FILL — ${quote.side} ${quote.outcome} ×${fill.size} @ $${fill.price.toFixed(4)} (fee $${fill.fee.toFixed(5)} maker) on ${runner.walletId}`, {
+              walletId: runner.walletId,
+              marketId: quote.marketId,
+              side: quote.side,
+              outcome: quote.outcome,
+              price: fill.price,
+              size: fill.size,
+              fee: fill.fee,
+            });
+          }
+        } catch (err: unknown) {
+          const msg = err instanceof Error ? err.message : String(err);
+          logger.error(
+            { walletId: runner.walletId, strategy: runner.strategy.name, err: msg },
+            'Resting-quote sweep error isolated — lane stays up (operator law)',
+          );
+        }
+      }
+    } finally {
+      this.restingSweepInFlight = false;
+    }
+  }
+
   private tickCount = 0;
   private marketUpdateCount = 0;
   private lastScanLog = 0;
@@ -282,6 +455,12 @@ export class Engine {
        Fire-and-forget with an in-flight guard; per-market gamma lookups are
        TTL-cached by OrderbookStream so this cannot burst the API budget. */
     void this.settleResolvedPositions();
+
+    /* Maker-quote sweep — resting GTC quotes are checked against the live
+       CLOB book every tick and filled as MAKERS (their own limit price,
+       zero fee) when the book crosses them. Fire-and-forget with an
+       in-flight guard, exactly like the settlement sweep. */
+    void this.sweepRestingQuotes();
 
     // Log a periodic scan summary every 12 ticks (~60 s at 5 s interval)
     if (this.tickCount % 12 === 0) {
@@ -451,10 +630,34 @@ export class Engine {
       try {
         /* ── Step B: check executable depth before sending ── */
         const depth = await this.checkDepth(order);
-        if (depth.filledSize <= 0) {
+        if (depth.filledSize <= 0 && order.timeInForce === 'GTC') {
+          /* GTC maker quote: "not marketable now" is NORMAL — it will REST
+             on the simulated book and fill as a maker when the market
+             crosses it. Visible (book snapshot attached), never dropped. */
+          logger.info({
+            walletId: order.walletId,
+            strategy: runner.strategy.name,
+            marketId: order.marketId,
+            side: order.side,
+            outcome: order.outcome,
+            price: order.price,
+            size: order.size,
+            reason: depth.reason,
+            book: depth.book,
+          }, 'GTC maker quote not marketable — will rest, not dropped');
+          consoleLog.info('DEPTH', `[${runner.strategy.name}] Maker quote will REST — ${order.side} ${order.outcome} ×${order.size} @ $${order.price.toFixed(4)} — ${depth.reason}`, {
+            walletId: order.walletId,
+            marketId: order.marketId,
+            side: order.side,
+            outcome: order.outcome,
+            price: order.price,
+            size: order.size,
+            book: depth.book,
+          });
+        } else if (depth.filledSize <= 0) {
           /* Pino too — drops were only reaching the dashboard ring buffer
              (consoleLog), which kept the copy-fleet stall invisible in
-             bot_out.log. */
+             bot_out.log. The book snapshot makes the drop self-explaining. */
           logger.warn({
             walletId: order.walletId,
             strategy: runner.strategy.name,
@@ -464,6 +667,7 @@ export class Engine {
             price: order.price,
             size: order.size,
             reason: depth.reason,
+            book: depth.book,
           }, 'Order dropped at depth check');
           consoleLog.warn('DEPTH', `[${runner.strategy.name}] Dropped ${order.side} ${order.outcome} ×${order.size} @ $${order.price.toFixed(4)} — ${depth.reason}`, {
             walletId: order.walletId,
@@ -473,21 +677,36 @@ export class Engine {
             price: order.price,
             size: order.size,
             reason: depth.reason,
+            book: depth.book,
           });
           continue;
         }
-        if (depth.filledSize < order.size) {
+        if (depth.filledSize < order.size && !(order.timeInForce === 'GTC' && depth.filledSize === 0)) {
           consoleLog.warn('DEPTH', `[${runner.strategy.name}] Thin book — only ${depth.filledSize}/${order.size} visible at $${order.price.toFixed(4)} for ${order.side} ${order.outcome}`, {
             walletId: order.walletId,
             marketId: order.marketId,
             visible: depth.filledSize,
             requested: order.size,
+            book: depth.book,
           });
         }
 
         /* ── Step A: route and use the REAL fill result ── */
         const fill = await this.orderRouter.route(order);
         if (!fill) {
+          if (order.timeInForce === 'GTC') {
+            /* Expected for maker quotes — the wallet rested the order (its
+               QUOTE RESTING / not-rested log is the authoritative detail). */
+            consoleLog.info('ORDER', `[${runner.strategy.name}] GTC quote handed to the book — no immediate fill (${order.side} ${order.outcome} ×${order.size} @ $${order.price.toFixed(4)})`, {
+              walletId: order.walletId,
+              marketId: order.marketId,
+              side: order.side,
+              outcome: order.outcome,
+              price: order.price,
+              size: order.size,
+            });
+            continue;
+          }
           logger.warn({
             walletId: order.walletId,
             strategy: runner.strategy.name,

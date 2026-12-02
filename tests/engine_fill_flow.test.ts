@@ -8,6 +8,7 @@ import { WalletManager } from '../src/wallets/wallet_manager';
 import { StrategyInterface } from '../src/strategies/strategy_interface';
 import { ClobFetcher, OrderBook } from '../src/data/clob_fetcher';
 import { AppConfig, MarketData, OrderFill, OrderRequest, WalletState } from '../src/types';
+import { logger } from '../src/reporting/logs';
 
 /* ── Stubs ── */
 
@@ -211,6 +212,63 @@ describe('Engine fill flow (Steps A + B)', () => {
 
     expect(h.wallet.calls).toBe(0); // never sent
     expect(h.fills.length).toBe(0);
+  });
+
+  it('depth drop names the real top-of-book and carries the book snapshot (visibility)', async () => {
+    // BUY limit 0.50 vs best ask 0.60 — the drop must SHOW the book it lost to
+    const h = buildHarness(
+      { bids: [{ price: 0.4, size: 50 }], asks: [{ price: 0.6, size: 80 }, { price: 0.62, size: 20 }] },
+      realFill,
+    );
+    h.seedMarket(marketData());
+    const warn = vi.spyOn(logger, 'warn');
+
+    try {
+      await h.processSignals();
+
+      expect(h.wallet.calls).toBe(0);
+      expect(warn).toHaveBeenCalledTimes(1);
+      const fields = warn.mock.calls[0][0] as Record<string, unknown>;
+      expect(String(fields.reason)).toContain('best ask 0.6000');
+      expect(String(fields.reason)).toContain('above the BUY limit');
+      const book = fields.book as {
+        bestBid: { price: number; size: number };
+        bestAsk: { price: number; size: number };
+        bidLevels: number;
+        askLevels: number;
+        crossingDepth: number;
+        topLevels: { price: number }[];
+      };
+      expect(book.bestAsk.price).toBeCloseTo(0.6, 6);
+      expect(book.bestAsk.size).toBeCloseTo(80, 6);
+      expect(book.bestBid.price).toBeCloseTo(0.4, 6);
+      expect(book.askLevels).toBe(2);
+      expect(book.bidLevels).toBe(1);
+      expect(book.crossingDepth).toBeCloseTo(100, 6); // 80 + 20 ask shares
+      expect(book.topLevels.map((l) => l.price)).toEqual([0.6, 0.62]);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('depth drop reports a one-sided book when the ask side is empty', async () => {
+    const h = buildHarness({ bids: [{ price: 0.4, size: 50 }], asks: [] }, realFill);
+    h.seedMarket(marketData());
+    const warn = vi.spyOn(logger, 'warn');
+
+    try {
+      await h.processSignals();
+
+      expect(h.wallet.calls).toBe(0);
+      const fields = warn.mock.calls[0][0] as Record<string, unknown>;
+      expect(String(fields.reason)).toContain('no asks');
+      const book = fields.book as { bestAsk: null; askLevels: number; crossingDepth: number };
+      expect(book.bestAsk).toBeNull();
+      expect(book.askLevels).toBe(0);
+      expect(book.crossingDepth).toBe(0);
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   it('still routes (with a warning) when the book is thin but non-zero', async () => {

@@ -156,7 +156,10 @@ export class SpreadStrategy extends BaseStrategy {
       const baseSize = Math.max(1, Math.floor(capital * 0.01 / price));
       const adjustedSize = Math.max(1, Math.floor(baseSize * inventoryPenalty));
 
-      return { ...order, price, size: adjustedSize };
+      /* True maker simulation (owner ask 2026-11-17): MM quotes are passive
+         by design. GTC lets the unfilled size REST on the simulated book
+         and fill as a maker (zero fee) when the live book crosses it. */
+      return { ...order, price, size: adjustedSize, timeInForce: 'GTC' };
     });
   }
 

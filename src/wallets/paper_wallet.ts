@@ -1,6 +1,6 @@
-﻿import { WalletConfig, WalletState, TradeRecord, OrderFill } from '../types';
+﻿import { WalletConfig, WalletState, TradeRecord, OrderFill, TimeInForce } from '../types';
 import { OrderbookStream } from '../data/orderbook_stream';
-import { ClobFetcher } from '../data/clob_fetcher';
+import { ClobFetcher, OrderBook } from '../data/clob_fetcher';
 import { matchAgainstBook, takerFeeUsdc } from '../paper_trading/book_matcher';
 import { logger } from '../reporting/logs';
 import { consoleLog } from '../reporting/console_log';
@@ -19,6 +19,42 @@ export interface PaperOrderRequest {
   side: 'BUY' | 'SELL';
   price: number;
   size: number;
+  /** FOK (default) = taker-only. GTC = maker-capable: unfilled size RESTS. */
+  timeInForce?: TimeInForce;
+}
+
+/** A GTC order's unfilled size resting on the simulated book. */
+export interface RestingQuote {
+  id: string;
+  marketId: string;
+  /** CLOB token the quote is priced on (YES/NO resolved at rest time). */
+  tokenId: string;
+  outcome: 'YES' | 'NO';
+  side: 'BUY' | 'SELL';
+  /** Maker limit price — also the fill price when the quote is crossed. */
+  price: number;
+  /** Remaining size. */
+  size: number;
+  createdAt: number;
+  /** Quotes die at TTL even if the strategy stops refreshing them. */
+  expiresAt: number;
+}
+
+/** How long a resting quote lives without a refresh (market_making re-quotes every ~30 s). */
+const RESTING_TTL_MS = 120_000;
+
+/**
+ * True when the LIVE book has traded through a resting quote: a resting BUY
+ * at P is lifted once the best ask is at/below P; a resting SELL at P is hit
+ * once the best bid is at/above P. Standard book-cross approximation for
+ * maker fills — the trigger is the real book; the fill price is always the
+ * quote's own limit, never a fabricated market price.
+ */
+export function restingQuoteCrossed(quote: RestingQuote, book: OrderBook): boolean {
+  if (quote.side === 'BUY') {
+    return book.asks.length > 0 && book.asks[0].price <= quote.price;
+  }
+  return book.bids.length > 0 && book.bids[0].price >= quote.price;
 }
 
 const MAX_TRADES = 1000;
@@ -28,6 +64,9 @@ export class PaperWallet {
   private readonly trades: TradeRecord[] = [];
   private displayName = '';
   private orderSeq = 0;
+  /** Resting maker quotes, keyed `${marketId}|${outcome}|${side}` (cancel-and-replace). */
+  private readonly resting = new Map<string, RestingQuote>();
+  private restingSeq = 0;
   /** Optional persistence hook — fired after every state mutation (fill, balance change, rename). */
   private onStateChange?: () => void;
 
@@ -202,7 +241,14 @@ export class PaperWallet {
     const size = request.side === 'SELL' ? Math.min(request.size, held) : request.size;
 
     const match = matchAgainstBook(book, { side: request.side, limitPrice: request.price, size });
-    if (match.filledSize <= 0) return null;
+    if (match.filledSize <= 0) {
+      /* GTC (maker-capable): nothing marketable — the size RESTS as a maker
+         quote instead of dying. FOK/undefined keeps legacy taker-only rules. */
+      if (request.timeInForce === 'GTC') {
+        this.restQuote(request, tokenId, size);
+      }
+      return null;
+    }
 
     const fee = takerFeeUsdc(match.filledSize, match.avgPrice, market.feeRate ?? 0, market.feeExponent ?? 0);
     if (request.side === 'BUY' && match.notional + fee > this.state.availableBalance) {
@@ -232,6 +278,11 @@ export class PaperWallet {
       { walletId, marketId: request.marketId, orderId, unfilled: match.unfilledSize },
     );
 
+    /* GTC partial: the taker walk filled what it could; the remainder rests. */
+    if (request.timeInForce === 'GTC' && match.unfilledSize > 0) {
+      this.restQuote(request, tokenId, match.unfilledSize);
+    }
+
     return {
       orderId,
       marketId: request.marketId,
@@ -240,6 +291,148 @@ export class PaperWallet {
       price: match.avgPrice,
       size: match.filledSize,
       fee,
+      feeAsset: 'USDC',
+      timestamp,
+    };
+  }
+
+  /* ━━ Resting maker quotes (true maker simulation — owner ask 2026-11-17) ━━ */
+
+  /** Current resting maker quotes (snapshot). */
+  getRestingQuotes(): RestingQuote[] {
+    return [...this.resting.values()];
+  }
+
+  /** Drop quotes past their TTL. Returns how many expired. */
+  expireRestingQuotes(now = Date.now()): number {
+    let expired = 0;
+    for (const [key, quote] of this.resting) {
+      if (quote.expiresAt <= now) {
+        this.resting.delete(key);
+        expired++;
+      }
+    }
+    return expired;
+  }
+
+  /**
+   * Rest (or replace) a maker quote: one quote per market+outcome+side — a
+   * fresh quote from the strategy cancels the stale one, exactly like a
+   * market maker refreshing quotes. Size is honest at post time: a BUY never
+   * exceeds what the balance could pay, a SELL never exceeds shares held.
+   * In-memory only: quotes are not persisted (strategies re-quote within
+   * seconds of a restart).
+   */
+  private restQuote(request: PaperOrderRequest, tokenId: string, size: number): void {
+    const walletId = this.state.walletId;
+    if (!(size > 0)) return;
+
+    let restSize = size;
+    if (request.side === 'BUY') {
+      const affordable = Math.floor(this.state.availableBalance / request.price);
+      if (affordable <= 0) {
+        logger.warn({ walletId, marketId: request.marketId, price: request.price }, 'PAPER GTC BUY not rested: insufficient balance');
+        return;
+      }
+      restSize = Math.min(restSize, affordable);
+    } else {
+      const held = this.state.openPositions.find(
+        (p) => p.marketId === request.marketId && p.outcome === request.outcome,
+      )?.size ?? 0;
+      restSize = Math.min(restSize, Math.floor(held));
+      if (restSize <= 0) {
+        logger.warn({ walletId, marketId: request.marketId }, 'PAPER GTC SELL not rested: no shares held');
+        return;
+      }
+    }
+
+    const key = `${request.marketId}|${request.outcome}|${request.side}`;
+    const replaced = this.resting.has(key);
+    const now = Date.now();
+    this.resting.set(key, {
+      id: `paper-${walletId}-rest-${++this.restingSeq}-${now}`,
+      marketId: request.marketId,
+      tokenId,
+      outcome: request.outcome,
+      side: request.side,
+      price: request.price,
+      size: restSize,
+      createdAt: now,
+      expiresAt: now + RESTING_TTL_MS,
+    });
+    consoleLog.info(
+      'ORDER',
+      `[${walletId}] QUOTE RESTING — ${request.side} ${request.outcome} ×${restSize} @ $${request.price.toFixed(4)} (maker GTC, TTL ${Math.round(RESTING_TTL_MS / 1000)}s${replaced ? ', replaced old quote' : ''})`,
+      { walletId, marketId: request.marketId, outcome: request.outcome, side: request.side, price: request.price, size: restSize, replaced },
+    );
+  }
+
+  /**
+   * Execute a crossed resting quote as a MAKER fill: at the quote's own
+   * limit price with ZERO fee (makers pay nothing). No balance lock exists
+   * between rest and fill, so the size is clamped to what the wallet can
+   * honestly pay (BUY) or actually holds (SELL); a zero clamp cancels the
+   * quote. Returns the OrderFill, or null when cancelled/missing.
+   */
+  fillResting(id: string): OrderFill | null {
+    const walletId = this.state.walletId;
+    const quote = [...this.resting.values()].find((q) => q.id === id);
+    if (!quote) return null;
+    this.resting.delete(`${quote.marketId}|${quote.outcome}|${quote.side}`);
+
+    let size = quote.size;
+    if (quote.side === 'BUY') {
+      const affordable = Math.floor(this.state.availableBalance / quote.price);
+      if (affordable < size) {
+        logger.warn({ walletId, marketId: quote.marketId, wanted: size, affordable }, 'PAPER maker BUY clamped to balance at fill time');
+        size = Math.max(0, affordable);
+      }
+    } else {
+      const held = this.state.openPositions.find(
+        (p) => p.marketId === quote.marketId && p.outcome === quote.outcome,
+      )?.size ?? 0;
+      size = Math.min(size, Math.floor(held));
+    }
+    if (size <= 0) {
+      consoleLog.warn('ORDER', `[${walletId}] Resting ${quote.side} ${quote.outcome} @ $${quote.price.toFixed(4)} cancelled — nothing to ${quote.side === 'BUY' ? 'buy with' : 'sell'}`, {
+        walletId,
+        marketId: quote.marketId,
+      });
+      return null;
+    }
+
+    const notional = size * quote.price;
+    const pos = this.state.openPositions.find(
+      (p) => p.marketId === quote.marketId && p.outcome === quote.outcome,
+    );
+    const realized = this.applyFill(quote, pos, size, quote.price, notional, 0);
+    const timestamp = Date.now();
+    const orderId = `paper-${walletId}-maker-${++this.orderSeq}-${timestamp}`;
+    this.recordTrade({
+      orderId,
+      marketId: quote.marketId,
+      outcome: quote.outcome,
+      side: quote.side,
+      price: quote.price,
+      size,
+      notional,
+      fee: 0,
+      pnl: realized,
+      timestamp,
+    });
+    consoleLog.success(
+      'FILL',
+      `[${walletId}] MAKER FILL (resting quote) ${quote.side} ${quote.outcome} ×${size} @ $${quote.price.toFixed(4)} (fee $0.00000 — maker) -> PnL $${realized.toFixed(4)} | Bal $${this.state.availableBalance.toFixed(2)}`,
+      { walletId, marketId: quote.marketId, orderId, price: quote.price, size },
+    );
+    return {
+      orderId,
+      marketId: quote.marketId,
+      outcome: quote.outcome,
+      side: quote.side,
+      price: quote.price,
+      size,
+      fee: 0,
       feeAsset: 'USDC',
       timestamp,
     };
