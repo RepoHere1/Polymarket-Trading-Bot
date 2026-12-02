@@ -1,18 +1,12 @@
 environment:
-  enable_live_trading: true
+  # DRY BOOK: live trading is off at the config level AND (see book_mode.ts) the
+  # process refuses to send a live order even if a live wallet were present.
+  # The LIVE account lives in its own repo/folder (Polymarket-LIVE).
+  enable_live_trading: false
 
 wallets:
-  - id: live_cross_market_arb
-    mode: LIVE
-    strategy: cross_market_arbitrage
-    capital: 100
-    risk_limits:
-      max_position_size: 20
-      max_exposure_per_market: 30
-      max_daily_loss: 15
-      max_open_trades: 10
-      max_drawdown: 0.2
-
+  # The LIVE wallet that used to sit here (`live_cross_market_arb`) now lives in
+  # the LIVE book only. A DRY config containing it is refused at boot.
   - id: wallet_2
     mode: PAPER
     strategy: ai_forecast

@@ -45,6 +45,13 @@ if ($Live) {
     $env:ENABLE_LIVE_TRADING = ""
     Write-Host "PAPER TRADING MODE (safe default)"
 }
+# 3b. THIS IS THE DRY BOOK. Not a preference - a property of this folder.
+#     book_mode.ts refuses to boot a DRY process that carries live wallets, and
+#     refuses to send a live order at all. The LIVE account lives in the
+#     Polymarket-LIVE folder/repo with its own config, database, port and tape.
+$env:BOOK_MODE = "DRY"
+
+
 
 # 4. duplicate-start guard: refuse to fight over the dashboard port.
 $dp = if ($env:DASHBOARD_PORT) { $env:DASHBOARD_PORT } else { "3000" }

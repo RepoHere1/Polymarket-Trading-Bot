@@ -3,6 +3,7 @@ import fs from 'fs';
 import path from 'path';
 import YAML from 'yaml';
 import { loadConfig } from './core/config_loader';
+import { assertConfigMatchesBook } from './core/book_mode';
 import { WalletManager } from './wallets/wallet_manager';
 import { KillSwitch } from './risk/kill_switch';
 import { RiskEngine } from './risk/risk_engine';
@@ -217,6 +218,10 @@ program
   .option('-c, --config <path>', 'Config path', 'config.yaml')
   .action(async (options: { config: string }) => {
     const config = loadConfig(options.config);
+    /* Which book is this? Declared by the start script (BOOK_MODE=DRY|LIVE).
+       Fails fast if the config belongs to the other book, so a paper process can
+       never quietly adopt live wallets — or the reverse. */
+    assertConfigMatchesBook(config);
     applyOperatorDeletedWallets(config);
     const walletManager = new WalletManager();
     for (const wallet of config.wallets) {

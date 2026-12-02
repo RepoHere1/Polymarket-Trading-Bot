@@ -34,6 +34,11 @@ Merge-EnvFile "D:\master.env"
 
 if ($Live) { $env:ENABLE_LIVE_TRADING = "true" } else { $env:ENABLE_LIVE_TRADING = "" }
 
+# This folder IS the DRY book (book_mode.ts). Live wallets are refused here at
+# boot, and a live order is refused at send time. The LIVE book is its own
+# folder/repo (Polymarket-LIVE) with its own config, database, port and tape.
+$env:BOOK_MODE = "DRY"
+
 # duplicate-start guard: refuse to fight over the dashboard port.
 $dp = if ($env:DASHBOARD_PORT) { $env:DASHBOARD_PORT } else { "3000" }
 $owner = (netstat -ano | Select-String ":$dp\s.*LISTENING") |

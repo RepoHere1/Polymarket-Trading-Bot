@@ -10,6 +10,7 @@ import {
   type PreviewOrderResponse,
 } from 'polymarket-us';
 import { WalletConfig, WalletState, TradeRecord, OrderFill } from '../types';
+import { bookMode } from '../core/book_mode';
 import { logger } from '../reporting/logs';
 import { consoleLog } from '../reporting/console_log';
 
@@ -365,6 +366,17 @@ export class PolymarketWallet {
   async placeOrder(request: LiveOrderRequest): Promise<OrderFill | null> {
     const walletId = this.state.walletId;
     const env = this.deps.env ?? process.env;
+
+    /* BOOK FENCE (KAI_UI_HANDOFF.md §4) — checked BEFORE anything else, because
+       it outranks every other gate: a DRY process holding a live wallet is a bug,
+       and it must be unable to send even one order. Runtime assertion, not a
+       config check. */
+    if (bookMode(env) === 'DRY') {
+      logger.error({ walletId }, 'DRY book: refusing to send a live order');
+      throw new Error(
+        `LIVE wallet ${walletId}: this process is BOOK_MODE=DRY — refusing to send a real order`,
+      );
+    }
 
     if (env.ENABLE_LIVE_TRADING !== 'true') {
       logger.error({ walletId }, 'LIVE order rejected: ENABLE_LIVE_TRADING is not "true" — no order sent');
