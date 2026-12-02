@@ -308,7 +308,8 @@ function FillLine($e) {
 # ── Main ──────────────────────────────────────────────────────────────────────
 Write-Host ("==== POLYMARKET TAPE - {0} book on :{1} (Ctrl+C stops the TAPE only) ====" -f $Cfg.Tag, $Cfg.Port) -ForegroundColor White
 Write-Host ("     read-only feed. Real orders place only when ENABLE_LIVE_TRADING=true AND POLYMARKET_DRY_RUN=false (AGENTS.md);") -ForegroundColor DarkGray
-Write-Host ("     the [{0}] tag below is a LABEL for which book this tape is watching - it is not a fence. Same for the two-process split to come." -f $Cfg.Tag) -ForegroundColor DarkGray
+Write-Host ("     the [{0}] tag below names WHICH BOOK this tape watches. This folder is also fenced in code: BOOK_MODE=DRY" -f $Cfg.Tag) -ForegroundColor DarkGray
+Write-Host ("     refuses to boot a config carrying live wallets AND refuses to send a live order at all (src/core/book_mode.ts).") -ForegroundColor DarkGray
 
 # Seed: never replay history on startup. Whatever is already in the ring buffer
 # happened before the operator sat down.

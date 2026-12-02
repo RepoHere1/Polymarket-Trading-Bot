@@ -250,5 +250,126 @@ could ever move real money, and neither gate is open.
 * `tape-dry.ps1` / `tape-live.ps1` — the script already takes `-Port`/`-Tag`, so
   the split is two thin wrappers once phase 3 exists.
 
+---
+
+## Session 3 — 2026-12-02 — Two books, two repos, two folders
+
+### 3.1 What landed
+
+| | DRY book | LIVE book |
+|---|---|---|
+| folder | `C:\Users\Device\GitReposMine\Polymarket-Trading-Bot` | `C:\Users\Device\GitReposMine\Polymarket-LIVE` |
+| remote | `RepoHere1/Polymarket-Trading-Bot` | `RepoHere1/Polymarket-LIVE` |
+| dashboard | `:3000` | `:3002` |
+| tape | `.\tape.ps1` — tag DRY | `.\tape.ps1` — tag LIVE (defaults changed) |
+| config.yaml | PAPER wallets only, `enable_live_trading: false` | LIVE wallet only, `enable_live_trading: true` |
+| `.env` | unchanged | own copy: `DASHBOARD_PORT=3002`, `BOOK_MODE=LIVE`, **`ENABLE_LIVE_TRADING` left blank** |
+| data | its own `.runtime\` | its own `.runtime\` (empty — no DB copied) |
+| `node_modules` | its own | its own (100 MB bootstrap copy, then independent) |
+
+Nothing is shared. The LIVE tree was exported with `git archive HEAD` — no `.git`,
+no `.runtime`, no `node_modules`, no `.env` travelled with it, so no database or
+secret is shared by construction.
+
+### 3.2 The fence, in code and proven
+
+`src/core/book_mode.ts`, driven by `BOOK_MODE` (set by each repo's start scripts):
+
+* **DRY refuses live wallets in config** — `assertConfigMatchesBook` throws, naming
+  the offending wallets.
+* **DRY refuses to send a live order** — `PolymarketWallet.placeOrder` calls
+  `bookMode(env)` *before any other gate* and throws. This is the fence that
+  actually protects money: config can be edited by anyone, a throw at send time
+  cannot. (Deliberately a *send-time* check, not a construction-time check —
+  refusing to construct would crash the DRY bot on boot while live lanes are
+  still being cleaned up.)
+* **LIVE refuses paper wallets in config**, and **refuses to boot at all unless
+  the owner has armed `ENABLE_LIVE_TRADING=true`**. It never sets that variable;
+  the error message says so verbatim (AGENTS.md rule 2).
+
+Verified against the compiled output of both repos, not just the source:
+
+```
+DRY  config: 11 wallets, modes=PAPER, enableLiveTrading=false
+DRY  boot assert: PASS
+LIVE boot assert rejects the DRY config: PASS
+DRY  order fence: PASS - "DRY book: refusing to send a live order..."
+
+LIVE config: 1 wallet, modes=LIVE
+LIVE disarmed boot REFUSED: "LIVE book refuses to start: ENABLE_LIVE_TRADING is not true..."
+LIVE armed boot: PASS
+DRY  mode refuses the LIVE config: PASS
+```
+
+`tests/book_mode.test.ts` locks all of it (8 tests). Gates in both repos:
+typecheck 0, lint 0, build 0, **DRY 35 files / 400 tests** and **LIVE 400 tests**.
+
+### 3.3 The card curve (both books)
+
+Every wallet card now carries the Kai-style cumulative-PnL curve at the top of the
+card, above the rest of its data. Implementation notes:
+
+* **Curved, not straight** — the same Catmull-Rom spline (`ctCurvedPath`) that Kai
+  gets from Chart.js `tension: 0.3`.
+* **Inline SVG, not a Chart.js canvas.** This page replaces `#wallets` and
+  `#wallets-live` innerHTML on every 1 s SSE tick, so a canvas chart would be
+  destroyed and rebuilt ~41 times a second. An SVG path re-renders with the card,
+  costs nothing, and never blinks. Chart.js's 200 KB UMD bundle is therefore not
+  vendored — it would be dead weight.
+* **One request for every card**: a single `/api/trades/all` every 30 s, not one
+  call per card. The curve only moves when a fill closes.
+* **Honest empty state** (Kai's own fix): a visible flat line at $0 captioned
+  "no closed trades yet" / "1 closed trade", never a bare box and never a fake line.
+* **Per book**: DRY negative is `#a30808`, LIVE negative is `#ff2b2b` (the owner's
+  SyncMaster calibration, handoff §5.5). The LIVE page also carries a fixed
+  `LIVE BOOK · :3002 · REAL MONEY` stamp, a `LIVE` logo and its own title.
+
+`.runtime/spark_test.mjs` renders the curve headlessly and asserts all of the
+above: empty / one-fill / many-fills, curve is cubic, winning=green, losing=red,
+and every point stays inside the 54 px viewBox.
+
+### 3.4 Push status — DRY done, LIVE blocked on one thing
+
+| repo | commit | pushed? |
+|---|---|---|
+| DRY `Polymarket-Trading-Bot` | `e340f7e` | **yes** — `origin/main` matches local |
+| LIVE `Polymarket-LIVE` | `3715d87` (local) | **no** — `remote: Repository not found` |
+
+`gh` has an invalid `GH_TOKEN` (`Failed to log in to github.com using token`) and
+is not otherwise authenticated, so no agent can create the new repository. Git
+Credential Manager *can* push (that is how DRY got there), but only to a repo that
+already exists. `RepoHere1/Polymarket-LIVE` plus four plausible alternative names
+were probed — none exist.
+
+**Owner action, one time:** create an EMPTY repo `RepoHere1/Polymarket-LIVE`
+(no README, no .gitignore — the history is already committed locally), then:
+
+```powershell
+cd 'C:\Users\Device\GitReposMine\Polymarket-LIVE'
+git push -u origin main
+```
+
+Nothing else is pending: the LIVE tree is committed, its `origin` is already set
+to that URL, and its gates are green.
+
+### 3.5 Two consequences of "never share data" worth knowing
+
+1. **The 3 LIVE_LANE wallets still live in the DRY book's `wallets.db`.** Their
+   rows were deliberately *not* copied into the LIVE repo — copying would move
+   paper-adjacent operator state into the live book and break the one-way rule.
+   Consequences: the DRY dashboard still lists 1 LIVE + 3 LIVE_LANE rows until the
+   owner deletes them there (the dashboard DELETE button is the only authority);
+   and those lanes must be **re-created in the LIVE book** to keep running. No
+   money moves with a row — the USDC sits on the polymarket.us account either way.
+   Note the DRY boot assert only polices *config*, not DB-restored rows, on
+   purpose: throwing on restored rows would take the DRY bot down at startup.
+   The send-time fence still makes those rows unable to spend.
+2. **The supervisor belongs to the DRY book.** `PolymarketBotSupervisor` health-checks
+   :3000 and relaunches `Polymarket-Trading-Bot`. Do not point it at the LIVE repo;
+   the LIVE book is started by hand, deliberately, and refuses to boot unarmed.
+   A LIVE supervisor is a separate decision for a later session.
+
+
+
 
 
