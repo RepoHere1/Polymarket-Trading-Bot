@@ -568,6 +568,48 @@ and the `ai_forecast → brain` wiring end to end).
 
 Both books carry the identical brain; LIVE keeps only its own deltas.
 
+### 5.6 Two things only a live run could have found
+
+**The DeepSeek key in `D:\master.env` is dead.** `401 Authentication Fails,
+your api key: ****f578 is invalid`. Because `Merge-EnvFile` is last-wins and
+`master.env` is merged last, `BRAIN_PROVIDER=deepseek` was forced on every start
+— so the brain had a provider that could never answer. `OPENROUTER_API_KEY`, in
+the same file, is valid.
+
+The fix is deliberately NOT failover: the brain probes each provider **once at
+boot** with a single 1-token call, keeps exactly one, and logs the reason the
+others were rejected:
+
+```
+BRAIN provider chosen at boot — the first choice was rejected
+BRAIN started (single model, continuous)
+BRAIN provider accepted        →  provider=openrouter model=deepseek/deepseek-chat
+```
+
+A key that dies *later* produces no verdicts; it never quietly swaps models
+mid-flight. `/api/brain` and the tape show which single model is thinking.
+
+**The OpenRouter balance is nearly empty.** With `max_tokens: 700` every call
+came back `402 — you requested up to 700 tokens, but can only afford 480`. The
+reply budget is now 300 (`BRAIN_MAX_TOKENS`), which fits and is ample for one
+JSON object. Result on the live DRY book:
+
+```json
+{"enabled":true,"provider":"openrouter","model":"deepseek/deepseek-chat",
+ "calls":4,"ok":3,"failed":0,"cached":3,"pending":2,"lastError":null}
+```
+
+Three real verdicts cached, more queued. **This will run dry**: ~480 affordable
+tokens is a handful of calls. Top up OpenRouter credits, or fix the DeepSeek key
+and set `BRAIN_PROVIDER=deepseek` — either way the brain keeps working and says
+so when it cannot.
+
+Also: the brain used to be fed only by a lane that had a free slot, so with every
+`ai_forecast` lane at its position cap it sat at `calls: 0`. The engine now hands
+it the 5 most liquid markets every 10s, independent of lane state — "constantly
+using the cloud AI" is a property of the loop, not of whether the book is full.
+
+
 
 
 

@@ -10,6 +10,7 @@ import { logger } from '../reporting/logs';
 import { consoleLog } from '../reporting/console_log';
 import { matchAgainstBook } from '../paper_trading/book_matcher';
 import { PaperWallet, restingQuoteCrossed } from '../wallets/paper_wallet';
+import { getBrain } from '../brain/ai_brain';
 
 interface StrategyRunner {
   strategy: StrategyInterface;
@@ -447,6 +448,40 @@ export class Engine {
   private lastScanLog = 0;
   private lastMarketErrLog = 0;
 
+  /** Throttle for the engine's brain sweep (see brainSweep). */
+  private lastBrainSweepAt = 0;
+
+  /**
+   * Feed the brain the market universe, not just whatever a lane happens to be
+   * able to trade. Bounded and throttled: 5 most-liquid markets per 10s, and the
+   * brain's own per-market TTL means each one is asked about once per TTL at
+   * most. Nothing here blocks the tick — watch() only queues.
+   */
+  private brainSweep(): void {
+    const brain = getBrain();
+    if (!brain || !brain.enabled) return;
+    const now = Date.now();
+    if (now - this.lastBrainSweepAt < 10_000) return;
+    this.lastBrainSweepAt = now;
+
+    const markets = this.stream.getAllMarkets();
+    if (!markets || markets.length === 0) return;
+    const top = [...markets]
+      .sort((a, b) => (b.liquidity ?? 0) - (a.liquidity ?? 0))
+      .slice(0, 5);
+
+    for (const m of top) {
+      brain.watch({
+        marketId: m.marketId,
+        question: m.question,
+        yesPrice: Number(m.outcomePrices?.[0] ?? m.midPrice ?? 0.5),
+        liquidityUsd: m.liquidity,
+        volumeUsd: m.volume24h,
+        endDate: m.endDate,
+      });
+    }
+  }
+
   private async tick(): Promise<void> {
     this.tickCount++;
 
@@ -461,6 +496,15 @@ export class Engine {
        zero fee) when the book crosses them. Fire-and-forget with an
        in-flight guard, exactly like the settlement sweep. */
     void this.sweepRestingQuotes();
+
+    /* ── THE BRAIN SWEEP ──────────────────────────────────────────────────
+       One model, always working. Every 10s the brain is handed the most liquid
+       markets in the stream (5 of them), independent of any lane's position cap
+       - so it is never idle just because the book is full, and a freed slot
+       finds a fresh verdict instead of a cold cache. The brain dedupes per
+       market via its TTL and spaces every call, so this cannot burst the
+       provider, and it never blocks this tick (watch() only queues). */
+    void this.brainSweep();
 
     // Log a periodic scan summary every 12 ticks (~60 s at 5 s interval)
     if (this.tickCount % 12 === 0) {

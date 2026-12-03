@@ -26,6 +26,7 @@ const baseCfg = (over: Partial<BrainConfig> = {}): BrainConfig => ({
   minIntervalMs: 0,
   verdictTtlMs: 60_000,
   maxWatch: 10,
+  maxTokens: 300,
   ...over,
 });
 

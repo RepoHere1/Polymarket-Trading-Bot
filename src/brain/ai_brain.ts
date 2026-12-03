@@ -73,6 +73,9 @@ export interface BrainConfig {
   minIntervalMs: number;
   verdictTtlMs: number;
   maxWatch: number;
+  /** Reply budget. Keep it small: the answer is one JSON object, and a large
+   *  max_tokens is rejected outright by providers on a thin balance. */
+  maxTokens: number;
   reason?: string;
 }
 
@@ -81,6 +84,12 @@ const DEFAULTS = {
   minIntervalMs: 3_000,
   verdictTtlMs: 10 * 60_000,
   maxWatch: 60,
+  /* 300 tokens is ample for {"probability":..,"confidence":..,"reasoning":..}.
+     It is also deliberately frugal: a provider with a thin balance rejects a
+     request whose max_tokens exceeds what the account can afford (OpenRouter
+     answers 402 at 700), and a brain that cannot afford to answer is a brain
+     that silently stops producing verdicts. */
+  maxTokens: 300,
 };
 
 /**
@@ -128,6 +137,7 @@ export function resolveBrainConfig(env: NodeJS.ProcessEnv = process.env): BrainC
       ? Number(env.BRAIN_TTL_MINUTES) * 60_000
       : DEFAULTS.verdictTtlMs,
     maxWatch: Number(env.BRAIN_MAX_WATCH ?? '') > 0 ? Number(env.BRAIN_MAX_WATCH) : DEFAULTS.maxWatch,
+    maxTokens: Number(env.BRAIN_MAX_TOKENS ?? '') > 0 ? Number(env.BRAIN_MAX_TOKENS) : DEFAULTS.maxTokens,
   };
 
   if (!apiKey) {
@@ -355,7 +365,7 @@ export class AiBrain {
             { role: 'user', content: user },
           ],
           temperature: 0.2,
-          max_tokens: 700,
+          max_tokens: this.cfg.maxTokens,
           response_format: { type: 'json_object' },
         }),
       });
