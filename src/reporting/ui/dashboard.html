@@ -1266,26 +1266,6 @@ function walletCard(w){
       moneyStrip='<div style="margin:10px 0 4px;padding:8px 10px;border:1px solid rgba(255,77,106,.25);background:rgba(255,77,106,.06);border-radius:8px;font-size:11px;line-height:1.6">This is the <strong>ONE real-money account wallet</strong> — the figure is the whole polymarket.us balance. To run several strategies on it, keep this paused and add <strong>LIVE LANES</strong>: each lane gets its own allotment and cannot touch the others.</div>';
     }
 
-    /* ── Top 10 positions by total PnL ── */
-    let posHtml='';
-    if(w.openPositions.length>0){
-      const sorted=w.openPositions.slice().map(pos=>{
-        const up=pos.unrealizedPnl||0;
-        return {...pos, totalPnl: pos.realizedPnl+up};
-      }).sort((a,b)=>b.totalPnl-a.totalPnl);
-      const top10=sorted.slice(0,10);
-      const showing=top10.length;
-      const total=w.openPositions.length;
-      posHtml='<div class="pos-sec"><div class="pos-title">📊 Top Positions'+(total>showing?' <span style="font-size:10px;color:var(--muted);font-weight:400">('+showing+' of '+total+')</span>':'')+'</div>'+
-        '<div class="pos-list">'+top10.map(pos=>{
-          const up=pos.unrealizedPnl||0;
-          const tp=pos.realizedPnl+up;
-          return '<div class="pos-row"><div class="pos-mkt" title="'+pos.marketId+'">'+pos.marketId.slice(0,20)+(pos.marketId.length>20?'…':'')+'</div>'+
-            '<div class="pos-out o-'+pos.outcome+'">'+pos.outcome+'</div>'+
-            '<div class="pos-sz">×'+fmt(pos.size,1)+'</div>'+
-            '<div class="pos-pnl '+pnlCls(tp)+'">$'+fmt(tp)+'</div></div>';
-        }).join('')+'</div></div>';
-    }
 
     return '<div class="w-card" style="cursor:pointer" onclick="openWalletDetail(\''+w.walletId+'\')" title="Click for detailed analytics">'+
       '<div class="w-hdr"><div class="w-left"><span class="w-id">'+dName+'</span><span class="w-strat">'+w.strategy+'</span></div><div style="display:flex;align-items:center;gap:8px"><button class="toggle-btn '+toggleCls+'" onclick="event.stopPropagation();toggleWallet(\''+w.walletId+'\','+isPaused+')" title="'+(isPaused?'Start':'Pause')+' this wallet"><span class="toggle-dot"></span>'+toggleLabel+'</button><span class="badge badge-'+w.mode+'">'+(w.mode==='LIVE_LANE'?'LIVE LANE':w.mode)+'</span></div></div>'+
@@ -1304,9 +1284,7 @@ function walletCard(w){
         : '<div class="rb-row"><span class="rb-label">Capital Used</span><div class="rb-track"><div class="rb-fill '+barCls(capR)+'" style="width:'+(capR*100).toFixed(1)+'%"></div></div><span class="rb-val">'+pct(capR)+'</span></div>')+
       '<div class="rb-row"><span class="rb-label">Daily Loss</span><div class="rb-track"><div class="rb-fill '+barCls(lossR)+'" style="width:'+(lossR*100).toFixed(1)+'%"></div></div><span class="rb-val">'+pct(lossR)+'</span></div>'+
       '<div class="rb-row"><span class="rb-label">Open Trades</span><div class="rb-track"><div class="rb-fill '+barCls(trR)+'" style="width:'+(trR*100).toFixed(1)+'%"></div></div><span class="rb-val">'+w.openPositions.length+'/'+w.riskLimits.maxOpenTrades+'</span></div>'+
-      '</div></div>'+
-      posHtml+
-      '</div></div>';
+      '</div></div></div></div>';
 }
 /* DASHBOARD TAB = PAPER ONLY and NO copy lanes — copy_trade wallets are
    managed on the Copy Trading tab (live section first, then paper). */
@@ -1344,7 +1322,12 @@ async function openWalletDetail(walletId){
     if(!r.ok){alert('Wallet not found');return}
     const d=await r.json();
     walletDetailId = walletId;
-    wdActiveTab = 'overview';
+    /* Land on the POSITIONS tab when the lane actually holds something: that is
+       the table the card used to duplicate, and it is why the operator clicks.
+       An empty lane opens on the overview instead of an empty table. */
+    wdActiveTab = (d.wallet && Array.isArray(d.wallet.openPositions) && d.wallet.openPositions.length > 0)
+      ? 'positions'
+      : 'overview';
     renderWalletDetail(d);
     document.getElementById('wallet-detail-overlay').classList.add('active');
     // Auto-refresh wallet detail every 2s

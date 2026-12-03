@@ -609,6 +609,29 @@ Also: the brain used to be fed only by a lane that had a free slot, so with ever
 it the 5 most liquid markets every 10s, independent of lane state — "constantly
 using the cloud AI" is a property of the loop, not of whether the book is full.
 
+---
+
+## Session 6 — 2026-12-02 — Positions belong behind the click
+
+The wallet **card** carried a `📊 Top Positions` strip (top 10 by PnL: market id,
+outcome, size, total PnL). Operator: *"move all this TOP POSITIONS info to the
+area after i click the card … will show after click on card not this main page."*
+
+It was a duplicate. Clicking a card already opens a **Positions** tab with a
+fuller table — every open position, average price, realised / unrealised / total
+PnL, and a drill-down per row. So the card block was **removed**, not relocated:
+`walletCard()` no longer computes it or renders it (20 lines gone, no ~10-row
+list rebuilt for 41 cards every second).
+
+One behavioural change, to match the request exactly: a card click now lands on
+that **Positions** tab when the lane holds anything, and on Overview when it does
+not — an empty lane should not open on an empty table.
+
+Verified on the served page: no `posHtml`, no `Top Positions` markup, detail
+table intact, the click-target expression present, sparkline curve still there,
+`node --check` clean on the inline script. Same change in both books.
+
+
 
 
 
