@@ -216,6 +216,25 @@ describe('AiBrain — continuous, non-blocking, never fabricates', () => {
     expect(brain.verdict('m1')).toBeUndefined();
   });
 
+  it('stops asking after a 402 — no point burning attempts on an empty balance', async () => {
+    const fetchImpl = vi.fn(async () => ({
+      ok: false, status: 402, statusText: 'Payment Required',
+      text: async () => 'can only afford 139 tokens', json: async () => ({}),
+    }) as unknown as Response);
+    const brain = new AiBrain(baseCfg(), { fetchImpl });
+    brain.start();
+    brain.watch({ marketId: 'a', question: 'qa', yesPrice: 0.5 });
+    expect(await waitFor(() => brain.stats().failed > 0)).toBe(true);
+
+    const callsAfterFailure = brain.stats().calls;
+    brain.watch({ marketId: 'b', question: 'qb', yesPrice: 0.5 }); // must be ignored
+    await new Promise((r) => setTimeout(r, 150));
+    await brain.stop();
+
+    expect(brain.stats().calls).toBe(callsAfterFailure);
+    expect(brain.stats().lastError).toMatch(/402/);
+  });
+
   it('exposes exactly one process-wide instance', () => {
     const b = initBrain({ OPENROUTER_API_KEY: 'k', BRAIN_MODEL: 'm' } as NodeJS.ProcessEnv);
     expect(getBrain()).toBe(b);

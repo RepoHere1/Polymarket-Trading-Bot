@@ -205,6 +205,9 @@ type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
+/** How long the brain idles after a 401/402 from the provider. */
+const FAILURE_COOLDOWN_MS = 10 * 60_000;
+
 export class AiBrain {
   private readonly cfg: BrainConfig;
   private readonly fetchImpl: FetchLike;
@@ -218,6 +221,9 @@ export class AiBrain {
   private failedCount = 0;
   private lastError: string | null = null;
   private lastCallAt: number | null = null;
+  /** After an auth/credit rejection there is no point asking again for a while:
+   *  the answer will be identical and every attempt is noise. */
+  private failureCooldownUntil = 0;
 
   constructor(cfg: BrainConfig, deps: { fetchImpl?: FetchLike } = {}) {
     this.cfg = cfg;
@@ -239,6 +245,9 @@ export class AiBrain {
   watch(input: BrainInput): void {
     if (!this.cfg.enabled) return;
     if (!input?.marketId || !input.question) return;
+    /* A rejected key or an empty balance is not a per-market problem, so do not
+       queue work that is guaranteed to fail. think() sets this after a 401/402. */
+    if (Date.now() < this.failureCooldownUntil) return;
     if ((this.nextEligibleAt.get(input.marketId) ?? 0) > Date.now()) return;
     const cached = this.cache.get(input.marketId);
     if (cached && Date.now() < cached.expiresAt) return;
@@ -405,6 +414,14 @@ export class AiBrain {
       const msg = err instanceof Error ? err.message : String(err);
       this.failedCount += 1;
       this.lastError = msg;
+      /* 401/402 is an account-level fault (bad key, no credit). Retrying will
+         fail identically for minutes, so idle instead of hammering: the brain
+         goes quiet, /api/brain and the tape keep showing exactly why. */
+      if (/^(401|402)\b/.test(msg)) {
+        this.failureCooldownUntil = Date.now() + FAILURE_COOLDOWN_MS;
+        logger.error({ err: msg, cooldownMs: FAILURE_COOLDOWN_MS },
+          'BRAIN account-level failure — going quiet until the credit/key is fixed');
+      }
       /* No verdict is cached: the strategy sees "no opinion" and does not act.
          Retry after a cooldown rather than hot-looping a broken call. */
       this.nextEligibleAt.set(input.marketId, Date.now() + Math.min(this.cfg.verdictTtlMs, 120_000));
