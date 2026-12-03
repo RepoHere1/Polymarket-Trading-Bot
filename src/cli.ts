@@ -16,6 +16,7 @@ import { logger } from './reporting/logs';
 import { DashboardServer } from './reporting/dashboard_server';
 import { WhaleService } from './whales/whale_service';
 import { WhaleAPI } from './whales/whale_api';
+import { initBrain } from './brain/ai_brain';
 import { CopyTradeStrategy, syncTrackedWhalesIntoCopyTrade } from './strategies/copy_trading/copy_trade_strategy';
 import { WalletStore } from './storage/wallet_store';
 import { DEFAULT_WHALE_CONFIG, DEFAULT_SCANNER_CONFIG, DEFAULT_API_POOL_CONFIG, DEFAULT_FAST_SCAN_CONFIG, DEFAULT_EXCHANGE_SOURCES } from './whales/whale_types';
@@ -259,6 +260,19 @@ program
     const engine = new Engine(config, walletManager, orderRouter);
     await engine.initialize();
     dashboardServer.setEngine(engine);
+
+    /* ── THE BRAIN: ONE model, thinking continuously ──────────────────────
+       Started before the engine ticks so its queue exists by the first tick.
+       It never blocks a tick (it runs its own loop) and it never invents a
+       verdict: no reply means no opinion, and the ai_forecast lanes do not act
+       on an absent opinion. */
+    const brain = initBrain(process.env);
+    if (brain.enabled) {
+      brain.start();
+    } else {
+      logger.warn({ reason: brain.stats().reason }, 'BRAIN is disabled — ai_forecast lanes will not trade');
+    }
+
     engine.start();
 
     /* Whale Tracking → copy-trade bridge: every whale the tracking engine

@@ -13,6 +13,7 @@ import type { WhaleAPI } from '../whales/whale_api';
 import type { Engine } from '../core/engine';
 import { CopyTradeStrategy } from '../strategies/copy_trading/copy_trade_strategy';
 import { getDataApiLimiterStats } from '../data/polymarket_data_api';
+import { getBrain } from '../brain/ai_brain';
 import { getDashboardHtml } from './ui/dashboard_page';
 
 /* ──────────────────────────────────────────────────────────────
@@ -1777,6 +1778,18 @@ export class DashboardServer {
        src/data/polymarket_data_api.ts. */
     if (path === '/api/data-api-limiter' && method === 'GET') {
       json(res, 200, getDataApiLimiterStats());
+      return;
+    }
+
+    /* ─── JSON: THE BRAIN (one model, continuous) ───
+       The tape and the page both read this: whether the brain is on, which
+       single model it is, how many calls succeeded/failed, and what the last
+       error was. An offline brain reports its reason rather than a zero. */
+    if (path === '/api/brain' && method === 'GET') {
+      const brain = getBrain();
+      json(res, 200, brain
+        ? brain.stats()
+        : { enabled: false, provider: 'none', model: 'none', reason: 'brain not initialised in this process' });
       return;
     }
 

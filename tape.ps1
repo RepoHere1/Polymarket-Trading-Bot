@@ -269,6 +269,26 @@ function BuildHourlyReport {
         [double]$l.rps, [double]$l.tokens, $l.burst, $(if ([double]$l.penaltyUntilInMs -gt 0) { ('ACTIVE ' + [int]$l.penaltyUntilInMs + 'ms') } else { 'none' }))
   }
 
+  # THE BRAIN: one model, continuous. An OFFLINE brain is reported with its
+  # reason, never as a silent zero - a missing brain is exactly why an
+  # ai_forecast lane would stop trading, and that must be visible here.
+  $b = J '/api/brain'
+  if ($b) {
+    if ($b.enabled) {
+      $bCol = 'DarkCyan'
+      if ([int]$b.calls -gt 0 -and [int]$b.failed -ge [int]$b.calls) { $bCol = 'Yellow' }
+      $bTxt = "BRAIN  {0}:{1} | calls {2} ok {3} failed {4} | cached {5} pending {6}" -f `
+        $b.provider, $b.model, [int]$b.calls, [int]$b.ok, [int]$b.failed, [int]$b.cached, [int]$b.pending
+      if ($b.lastError) {
+        $errTxt = [string]$b.lastError
+        $bTxt += ' | last: ' + $errTxt.Substring(0, [Math]::Min(70, $errTxt.Length))
+      }
+      HourLine $bCol $bTxt
+    } else {
+      HourLine 'Yellow' ("BRAIN  OFF - {0}" -f $(if ($b.reason) { $b.reason } else { 'disabled' }))
+    }
+  }
+
   # What the live section deliberately swallowed, so silence is never mistaken
   # for "nothing is happening".
   if ($script:suppressed.Count -gt 0) {

@@ -468,6 +468,107 @@ Two independent fixes, because each stands on its own:
 Verified live: `BUY NO x1`, `BUY YES x2`, and **zero** `??` occurrences in a
 20-second run.
 
+---
+
+## Session 5 — 2026-12-02 — THE BRAIN (one model, continuous)
+
+### 5.1 What was actually there
+
+Nothing. `grep` for `openrouter.ai`, `chat/completions`, `api.openai`,
+`anthropic` across `src/` returned **zero** real usages. `AiForecastStrategy` is
+a numeric factor ensemble — EMA crossover, GBM significance, half-Kelly sizing —
+that had an AI name and never called a model. `OPENROUTER_API_KEY` sat in `.env`
+unused. There was no panel to dismantle because there was no panel: a multi-AI
+system would have been something to replace; there was only a name.
+
+The owner's environment already declares the right shape, so the brain follows
+it rather than inventing a convention:
+
+```
+BRAIN_PROVIDER = deepseek
+BRAIN_MODEL    = deepseek-reasoner
+LLM_TIMEOUT_SECONDS = 180
+```
+
+### 5.2 What was built
+
+`src/brain/ai_brain.ts` — **one** provider, **one** model, thinking continuously.
+
+* **It cannot block a tick.** The engine tick is synchronous, so an HTTP call can
+  never sit inside it. Strategies call `watch()` (synchronous, queues) and read
+  `verdict()` (synchronous, cache). The model call happens on the brain's own loop.
+* **One request in flight**, spaced by `BRAIN_MIN_INTERVAL_MS` (default 3 s),
+  with a per-market TTL (`BRAIN_TTL_MINUTES`, default 10) and a bounded watchlist
+  (`BRAIN_MAX_WATCH`, default 60). 45 lanes cannot stampede a provider.
+* **No fabrication.** A non-2xx, a timeout, or a reply that is not a probability
+  produces **no verdict at all**. `probability` of exactly 0 or 1 is rejected (it
+  cannot be bet against and is almost always the model being glib). Failures are
+  retried after a cooldown, and the last error is exposed.
+* **No silent failover.** If `BRAIN_PROVIDER=deepseek` there is no list of
+  alternates to fall back to — a quiet switch to a different model is how "one
+  brain" stops being one thing.
+
+### 5.3 How it decides
+
+`ai_forecast` now has two layers with different jobs:
+
+| layer | job |
+|---|---|
+| factor ensemble | **screens** — which markets are worth a look, and which direction |
+| the brain | **decides** — must agree with that direction before a signal survives |
+
+```
+YES signal survives only if P(YES) > 0.52
+NO  signal survives only if P(YES) < 0.48
+no verdict yet        -> ask, and DO NOT TRADE that market this tick
+```
+
+An absent opinion is not permission. The brain's own confidence *scales* the
+signal (`confidence × (0.5 + 0.5·brainConfidence)`) — it can damp a trade, never
+inflate one. Everything is still subject to the exit law: the brain decides the
+ENTRY, positions still exit only on a regime flip or resolution.
+
+While a lane is at its position cap it now runs `hydrateBrain()`: a sweep every
+10 s over the 5 most liquid markets it watches, so the brain keeps a standing
+view warm instead of going dark and greeting every freed slot with a cold cache.
+
+### 5.4 Where you can see it
+
+* `GET /api/brain` → `{enabled, provider, model, calls, ok, failed, cached, pending, lastError}`.
+* The tape's hourly block prints it:
+
+  ```
+  BRAIN  deepseek:deepseek-reasoner | calls 12 ok 12 failed 0 | cached 9 pending 0
+  BRAIN  OFF - no API key for provider "openrouter" (expected OPENROUTER_API_KEY)
+  ```
+
+  A disabled brain says why. It never prints as a silent zero, because an offline
+  brain is exactly why an `ai_forecast` lane would stop trading.
+
+Live on `:3000` right now:
+
+```json
+{"enabled":true,"provider":"deepseek","model":"deepseek-reasoner","calls":0,...}
+```
+
+`calls: 0` at boot is correct and worth understanding: the sweep needs 10 price
+ticks per market (~2.5 min at the 15 s book poll) before a market is worth asking
+about, and every `ai_forecast` lane started at its position cap. The wiring is
+proven instead by test: `hydrateBrain()` queues the liquid markets, the brain is
+started, a call happens, a verdict is cached.
+
+### 5.5 Tests — 19, all green
+
+`tests/ai_brain.test.ts`: config resolution (both providers, missing key/model,
+timeout), verdict parsing (fences, prose, 0/1/out-of-range/non-numeric,
+confidence clamping), and behaviour (verdict cached, asked once per TTL, no
+verdict on 429, no verdict on prose, no verdict on timeout, calls spaced out,
+verdicts expire, disabled brain does nothing, single process-wide instance,
+and the `ai_forecast → brain` wiring end to end).
+
+Both books carry the identical brain; LIVE keeps only its own deltas.
+
+
 
 
 

@@ -1,5 +1,6 @@
 import { BaseStrategy } from '../strategy_interface';
 import { Signal, MarketData, OrderRequest } from '../../types';
+import { getBrain } from '../../brain/ai_brain';
 import {
   normalCDF,
   kellyBankrollFraction,
@@ -46,6 +47,10 @@ const PRICE_FLOOR = 0.06;
 const PRICE_CEILING = 0.94;
 const MAX_POSITIONS = 10;
 const MAX_CONFIDENCE = 0.90;
+/* How far the brain's P(YES) must sit from 0.5, in the direction of the trade,
+   before the ensemble's signal is allowed through. A coin-flip verdict is a veto,
+   not an endorsement. */
+const BRAIN_MIN_EDGE = 0.02;
 
 type Regime = 'trending' | 'ranging' | 'volatile';
 
@@ -71,6 +76,8 @@ export class AiForecastStrategy extends BaseStrategy {
   private priceHistory = new Map<string, number[]>();
   private volumeHistory = new Map<string, number[]>();
   private positions: ManagedPosition[] = [];
+  /** Throttle for the at-cap brain sweep (see hydrateBrain). */
+  private lastBrainSweepAt = 0;
 
   /* ── Market update ──────────────────────────────────────────── */
   override onMarketUpdate(data: MarketData): void {
@@ -88,9 +95,52 @@ export class AiForecastStrategy extends BaseStrategy {
   }
 
   /* ── Signal generation ──────────────────────────────────────── */
+  /**
+   * Keep the brain's standing view warm while this lane is at its position cap.
+   *
+   * The brain costs real money per call, so this is throttled three ways: at most
+   * one sweep per 10s, at most 5 markets per sweep (most liquid first), and the
+   * brain itself caches each market for its TTL and spaces every call. In steady
+   * state that is a handful of calls per ten minutes, not a flood — but the brain
+   * is always working, which is the point of having one.
+   */
+  private hydrateBrain(): void {
+    const brain = getBrain();
+    if (!brain || !brain.enabled) return;
+    const now = Date.now();
+    if (now - this.lastBrainSweepAt < 10_000) return;
+    this.lastBrainSweepAt = now;
+
+    const candidates: Array<{ market: MarketData; prices: number[] }> = [];
+    for (const [marketId, market] of this.markets) {
+      const prices = this.priceHistory.get(marketId) ?? [];
+      if (prices.length < MIN_HISTORY) continue;
+      candidates.push({ market, prices });
+    }
+    candidates.sort((a, b) => (b.market.liquidity ?? 0) - (a.market.liquidity ?? 0));
+
+    for (const c of candidates.slice(0, 5)) {
+      brain.watch({
+        marketId: c.market.marketId,
+        question: c.market.question,
+        yesPrice: Number(c.market.outcomePrices[0] ?? c.market.midPrice ?? 0.5),
+        history: c.prices.slice(-30),
+        liquidityUsd: c.market.liquidity,
+        volumeUsd: c.market.volume24h,
+        endDate: c.market.endDate,
+      });
+    }
+  }
+
   generateSignals(): Signal[] {
     const signals: Signal[] = [];
-    if (this.positions.length >= MAX_POSITIONS) return signals;
+    /* At the position cap this lane cannot open anything — but the brain must
+       not go dark, or a freed slot starts from a cold cache. Keep a standing
+       view of the most liquid markets this lane is watching (throttled). */
+    if (this.positions.length >= MAX_POSITIONS) {
+      this.hydrateBrain();
+      return signals;
+    }
 
     for (const [marketId, market] of this.markets) {
       if (!this.passesFilters(market)) continue;
@@ -143,11 +193,42 @@ export class AiForecastStrategy extends BaseStrategy {
         0.3 + agreementRatio * 0.3 + avgStrength * 0.2 + regimeBonus,
       );
 
+      /* ── THE BRAIN DECIDES ────────────────────────────────────────────────
+         The factor ensemble SCREENS (it decides which markets are worth a look);
+         the single model has the final say on direction. This stays synchronous
+         and cheap: watch() only queues, verdict() reads a cache. The HTTP call
+         happens on the brain's own loop, never inside this tick.
+
+         No verdict yet -> ask and DO NOT TRADE this market on this tick. An
+         absent opinion is not permission. A verdict that disagrees -> the signal
+         is dropped: the brain outranks the factors by design. */
+      let finalConfidence = confidence;
+      const brain = getBrain();
+      if (brain && brain.enabled) {
+        brain.watch({
+          marketId,
+          question: market.question,
+          yesPrice: Number(market.outcomePrices[0] ?? market.midPrice ?? 0.5),
+          history: prices.slice(-30),
+          liquidityUsd: market.liquidity,
+          volumeUsd: market.volume24h,
+          endDate: market.endDate,
+        });
+        const verdict = brain.verdict(marketId);
+        if (!verdict) continue;
+        const agrees = outcome === 'YES'
+          ? verdict.probability > 0.5 + BRAIN_MIN_EDGE
+          : verdict.probability < 0.5 - BRAIN_MIN_EDGE;
+        if (!agrees) continue;
+        // The brain's own confidence scales the signal, it never inflates it.
+        finalConfidence = Math.min(MAX_CONFIDENCE, confidence * (0.5 + 0.5 * verdict.confidence));
+      }
+
       signals.push({
         marketId,
         outcome,
         side: 'BUY',
-        confidence,
+        confidence: finalConfidence,
         edge,
       });
     }
