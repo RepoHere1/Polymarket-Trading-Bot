@@ -16,7 +16,7 @@ import { logger } from './reporting/logs';
 import { DashboardServer } from './reporting/dashboard_server';
 import { WhaleService } from './whales/whale_service';
 import { WhaleAPI } from './whales/whale_api';
-import { initBrain } from './brain/ai_brain';
+import { initBrainAuto } from './brain/ai_brain';
 import { CopyTradeStrategy, syncTrackedWhalesIntoCopyTrade } from './strategies/copy_trading/copy_trade_strategy';
 import { WalletStore } from './storage/wallet_store';
 import { DEFAULT_WHALE_CONFIG, DEFAULT_SCANNER_CONFIG, DEFAULT_API_POOL_CONFIG, DEFAULT_FAST_SCAN_CONFIG, DEFAULT_EXCHANGE_SOURCES } from './whales/whale_types';
@@ -266,11 +266,15 @@ program
        It never blocks a tick (it runs its own loop) and it never invents a
        verdict: no reply means no opinion, and the ai_forecast lanes do not act
        on an absent opinion. */
-    const brain = initBrain(process.env);
+    const { brain, probes } = await initBrainAuto(process.env);
     if (brain.enabled) {
       brain.start();
+      logger.info(
+        { provider: brain.config.provider, model: brain.config.model, probes },
+        'BRAIN provider accepted',
+      );
     } else {
-      logger.warn({ reason: brain.stats().reason }, 'BRAIN is disabled — ai_forecast lanes will not trade');
+      logger.error({ reason: brain.stats().reason, probes }, 'BRAIN is disabled — ai_forecast lanes will not trade');
     }
 
     engine.start();

@@ -102,12 +102,22 @@ export function resolveBrainConfig(env: NodeJS.ProcessEnv = process.env): BrainC
     : (env.OPENROUTER_BASE_URL ?? 'https://openrouter.ai/api/v1').trim();
 
   const model = (env.BRAIN_MODEL ?? env.OPENROUTER_MODEL ?? '').trim();
+  /* One model, and the NAME has to belong to the provider that was chosen.
+     The only translation worth doing is the real collision: a DeepSeek-native id
+     ("deepseek-reasoner") handed to OpenRouter, which wants "vendor/model" and
+     4xxs otherwise. Anything else is passed through VERBATIM - silently swapping
+     in a different model would make "one brain" a lie. A bad id fails loudly. */
+  const deepSeekNative = /^deepseek-/.test(model) && !model.includes('/');
+  const fallbackModel = (env.OPENROUTER_MODEL ?? 'deepseek/deepseek-chat').trim();
+  const modelForProvider = provider === 'deepseek'
+    ? (model || 'deepseek-reasoner')
+    : (deepSeekNative || !model ? fallbackModel : model);
 
   const timeoutSec = Number(env.LLM_TIMEOUT_SECONDS ?? '');
   const cfg: BrainConfig = {
     enabled: true,
     provider,
-    model,
+    model: modelForProvider,
     baseUrl: baseUrl.replace(/\/+$/, ''),
     apiKey,
     timeoutMs: Number.isFinite(timeoutSec) && timeoutSec > 0 ? timeoutSec * 1000 : DEFAULTS.timeoutMs,
@@ -408,4 +418,93 @@ export function initBrain(env: NodeJS.ProcessEnv = process.env, deps: { fetchImp
 
 export function getBrain(): AiBrain | undefined {
   return instance;
+}
+
+export interface BrainProbeResult { ok: boolean; reason?: string }
+
+/**
+ * Validate a key with the smallest possible REAL call.
+ *
+ * Not `/models`: OpenRouter serves that publicly, so a 200 there proves nothing
+ * about the key. One token of a chat completion is the only honest test — and it
+ * runs once at boot, so the cost is a rounding error.
+ */
+export async function probeProvider(
+  cfg: BrainConfig,
+  fetchImpl: FetchLike = (input, init) => fetch(input, init),
+): Promise<BrainProbeResult> {
+  if (!cfg.apiKey) return { ok: false, reason: 'no API key' };
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 20_000);
+  try {
+    const res = await fetchImpl(`${cfg.baseUrl}/chat/completions`, {
+      method: 'POST',
+      signal: controller.signal,
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cfg.apiKey}` },
+      body: JSON.stringify({
+        model: cfg.model,
+        messages: [{ role: 'user', content: 'reply with the single word: ok' }],
+        max_tokens: 8,
+      }),
+    });
+    if (!res.ok) {
+      const body = await res.text().catch(() => '');
+      return { ok: false, reason: `${res.status} ${body.slice(0, 140)}`.trim() };
+    }
+    return { ok: true };
+  } catch (err: unknown) {
+    return { ok: false, reason: err instanceof Error ? err.message : String(err) };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Boot-time provider selection. Exactly ONE provider survives, and the choice is
+ * printed together with the reason the others were rejected.
+ *
+ * This is NOT mid-flight failover: it happens once, before the brain thinks, and
+ * the outcome is visible on /api/brain and on the tape. A key that stopped
+ * working at 03:00 still produces "no verdict" for every market — it never
+ * quietly changes which model is making the decisions.
+ */
+export async function initBrainAuto(
+  env: NodeJS.ProcessEnv = process.env,
+  deps: { fetchImpl?: FetchLike } = {},
+): Promise<{ brain: AiBrain; probes: Array<{ provider: string; ok: boolean; reason?: string }> }> {
+  const preferred = (env.BRAIN_PROVIDER ?? 'auto').trim().toLowerCase();
+  const order: Array<'openrouter' | 'deepseek'> = preferred === 'deepseek'
+    ? ['deepseek', 'openrouter']
+    : ['openrouter', 'deepseek'];
+
+  const probes: Array<{ provider: string; ok: boolean; reason?: string }> = [];
+
+  for (const provider of order) {
+    const cfg = resolveBrainConfig({ ...env, BRAIN_PROVIDER: provider } as NodeJS.ProcessEnv);
+    if (!cfg.enabled) {
+      probes.push({ provider, ok: false, reason: cfg.reason });
+      continue;
+    }
+    const res = await probeProvider(cfg, deps.fetchImpl);
+    probes.push({ provider, ok: res.ok, reason: res.reason });
+    if (!res.ok) continue;
+
+    if (provider !== order[0]) {
+      logger.warn(
+        { used: provider, rejected: probes.filter((p) => !p.ok).map((p) => `${p.provider}: ${p.reason}`) },
+        'BRAIN provider chosen at boot — the first choice was rejected',
+      );
+      consoleLog.warn('SYSTEM', `BRAIN fell back to ${provider} at boot (${probes.filter((p) => !p.ok).map((p) => p.provider).join(', ')} rejected)`);
+    }
+    const brain = new AiBrain(cfg, deps);
+    instance = brain;
+    return { brain, probes };
+  }
+
+  const disabledCfg = resolveBrainConfig({ ...env, BRAIN_PROVIDER: order[0] } as NodeJS.ProcessEnv);
+  disabledCfg.enabled = false;
+  disabledCfg.reason = probes.map((p) => `${p.provider}: ${p.reason ?? 'rejected'}`).join(' | ');
+  const brain = new AiBrain(disabledCfg, deps);
+  instance = brain;
+  return { brain, probes };
 }

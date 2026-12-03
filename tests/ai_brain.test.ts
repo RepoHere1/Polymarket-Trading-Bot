@@ -5,6 +5,7 @@ import {
   parseVerdict,
   extractJson,
   initBrain,
+  initBrainAuto,
   getBrain,
   type BrainConfig,
 } from '../src/brain/ai_brain';
@@ -217,6 +218,54 @@ describe('AiBrain — continuous, non-blocking, never fabricates', () => {
   it('exposes exactly one process-wide instance', () => {
     const b = initBrain({ OPENROUTER_API_KEY: 'k', BRAIN_MODEL: 'm' } as NodeJS.ProcessEnv);
     expect(getBrain()).toBe(b);
+  });
+});
+
+describe('boot-time provider selection — one provider, chosen once', () => {
+  const okRes = () => ({ ok: true, status: 200, text: async () => '', json: async () => ({}) }) as unknown as Response;
+  const badRes = (status = 401, body = 'invalid key') => ({
+    ok: false, status, text: async () => body, json: async () => ({}),
+  }) as unknown as Response;
+
+  it('uses the provider whose key works, and reports why the other lost', async () => {
+    const fetchImpl = vi.fn(async (url: string) => (
+      url.includes('api.deepseek.com') ? badRes() : okRes()
+    ));
+    const { brain, probes } = await initBrainAuto({
+      BRAIN_PROVIDER: 'deepseek', BRAIN_MODEL: 'deepseek-reasoner',
+      DEEPSEEK_API_KEY: 'bad', DEEPSEEK_BASE_URL: 'https://api.deepseek.com',
+      OPENROUTER_API_KEY: 'good', OPENROUTER_BASE_URL: 'https://openrouter.ai/api/v1',
+    } as NodeJS.ProcessEnv, { fetchImpl });
+
+    expect(brain.enabled).toBe(true);
+    expect(brain.config.provider).toBe('openrouter');
+    /* The model id must belong to the chosen provider: vendor/model on OpenRouter,
+       never the DeepSeek-native "deepseek-reasoner" (instant 4xx). */
+    expect(brain.config.model).toContain('/');
+    expect(probes[0]).toMatchObject({ provider: 'deepseek', ok: false });
+    expect(probes[1]).toMatchObject({ provider: 'openrouter', ok: true });
+  });
+
+  it('prefers openrouter by default and does not even probe the other when it works', async () => {
+    const fetchImpl = vi.fn(async () => okRes());
+    const { brain, probes } = await initBrainAuto({
+      OPENROUTER_API_KEY: 'k1', OPENROUTER_MODEL: 'deepseek/deepseek-chat', DEEPSEEK_API_KEY: 'k2',
+    } as NodeJS.ProcessEnv, { fetchImpl });
+
+    expect(brain.config.provider).toBe('openrouter');
+    expect(brain.config.model).toBe('deepseek/deepseek-chat');
+    expect(probes).toHaveLength(1);
+  });
+
+  it('disables the brain with BOTH reasons when no key works', async () => {
+    const fetchImpl = vi.fn(async () => badRes(401, 'nope'));
+    const { brain } = await initBrainAuto({
+      OPENROUTER_API_KEY: 'bad', BRAIN_MODEL: 'x', DEEPSEEK_API_KEY: 'bad',
+    } as NodeJS.ProcessEnv, { fetchImpl });
+
+    expect(brain.enabled).toBe(false);
+    expect(brain.stats().reason).toMatch(/openrouter/);
+    expect(brain.stats().reason).toMatch(/deepseek/);
   });
 });
 
