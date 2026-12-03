@@ -631,6 +631,12 @@ Verified on the served page: no `posHtml`, no `Top Positions` markup, detail
 table intact, the click-target expression present, sparkline curve still there,
 `node --check` clean on the inline script. Same change in both books.
 
+The eight `.pos-*` CSS rules that only that block used are gone too — checked
+first that nothing else referenced them (the page builds markup inside JS strings,
+so a `class="pos-…"` grep alone would have missed usages), then removed:
+`pos-sec · pos-title · pos-list · pos-row · pos-mkt · pos-out · pos-sz · pos-pnl`.
+The served page shrank 230,538 → 229,724 bytes with nothing lost.
+
 
 
 
